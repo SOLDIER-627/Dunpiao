@@ -174,6 +174,15 @@ CTA_CONTAINER = "cn.damai:id/trade_project_detail_purchase_status_bar_container_
 SKU_MARKERS = (FLOWLAYOUT, LAYOUT_SKU, TV_PRICE_NAME)      # 上游 sku_selectors 子集
 CONFIRM_TEXTS = ("确认购买", "实名观演人", "立即提交")       # 上游 _confirm_page_ready
 
+# 开售态固定坐标（分辨率 1200×2670；2026-11-25 薛之谦、11-30 周传雄三次独立实测一致）：
+#   详情页购票 CTA 容器 [315,2508,1170,2643]  → 中心 (742,2575)
+#   SKU 开售态确定 btn_buy_view [726,2514,1137,2646] → 中心 (931,2580)
+#   确认购买页 立即提交 [747,2515,1137,2647] → 中心 (942,2581)
+# 注意：预约态 precapture 抓到的确定是宽「已预约」按钮 (690,2580)，开售态会变位——
+# 抢票热路径一律以开售态固定位为准（录入流程：precapture 后人工校对 buy_xy）
+SALE_BUY_XY = (931, 2580)
+CONFIRM_SUBMIT_XY = (942, 2581)
+
 # ---- buy_button_guard 文案护栏（照抄上游 buy_button_guard.py）----
 SAFE_TEXTS = frozenset({
     "立即购买", "立即购票", "立即抢票", "立即预定", "立即预订",
@@ -397,8 +406,14 @@ class Runner:
     # 的风险；灰按钮竞态由循环重试覆盖。这也是上游 formal 模式禁用本
     # 路径的原因之一，故不盲点第三下。
     def shell_price_and_buy_until_confirm(self, price_xy, buy_xy) -> bool:
-        # price_xy=None（--preselect 预选模式）：面板已预选目标档，只点确定
-        taps = [buy_xy] if price_xy is None else [price_xy, buy_xy]
+        # price_xy=None（--preselect 预选模式）：面板已预选目标档，只点确定。
+        # 预选模式下确定候选位 = 开售态固定位优先，预约态缓存位补击：
+        # precapture 抓的 (690,2580) 是预约态底栏，开售态固定 (931,2580)
+        # （2026-11-25/30 三次实测；2026-11-30 周传雄实战因只用缓存位全落空）
+        if price_xy is None and tuple(buy_xy) != SALE_BUY_XY:
+            taps = [SALE_BUY_XY, tuple(buy_xy)]
+        else:
+            taps = [buy_xy] if price_xy is None else [price_xy, buy_xy]
         shell_end = time.monotonic() + 0.9
         while time.monotonic() < shell_end:
             shell_taps(self.d, taps)
@@ -1215,7 +1230,9 @@ def run(args, mode: str = "rush") -> int:
         })
         gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
         r.log("s4: 点击『立即提交』（提交前核对已全过）——此后不盲重试，到收银台即停")
-        r.tap(order["submit_button"]["bounds"], "立即提交")
+        sb = order.get("submit_button")
+        # 常规路径 submit_button 来自订单页 dump；拿不到时用开售态固定位兜底
+        r.tap(sb["bounds"] if sb else [*CONFIRM_SUBMIT_XY, *CONFIRM_SUBMIT_XY], "立即提交")
         r.mark("submit_tap")
 
         # ---- 5) 提交后结果验证（上游 verify_order_result 同构：只读
