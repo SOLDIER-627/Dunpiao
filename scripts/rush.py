@@ -1,7 +1,10 @@
 #!/usr/bin/env python
-"""抢票模式（开售）——详情页待命 → T0 直点 → 订单页核对 →（--submit）提交 → 收银台即停。
+"""抢票模式（开售）：核对详情页，等待开售后重新定位。
 
 用法：
+    # 核对手机页面和配置，读取后退出
+    .venv/bin/python scripts/rush.py --check-only --wait-open 10:00
+
     # 无提交，只到订单页核对（演练/预演）
     .venv/bin/python scripts/rush.py --show-tag libenben_780_20261128 --expected-total 780.00
 
@@ -29,7 +32,7 @@ from src.dunpiao import engine  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="rush.py",
-        description="抢票模式：开售倒计时 + 三击热路径（CTA→确定→立即提交），付款人工",
+        description="抢票模式：核对详情页、等待开售、逐页确认",
     )
     engine.add_common_args(ap)
     engine.add_rush_args(ap)

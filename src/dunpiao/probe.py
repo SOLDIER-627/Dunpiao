@@ -131,6 +131,7 @@ def analyze(root: ET.Element, package: str, activity: str | None = None) -> dict
         "title": None,
         "venue": None,
         "show_time": None,
+        "sale_time_text": None,
         "price_range": None,
         "cta": {
             "container_present": False,
@@ -240,6 +241,7 @@ def analyze(root: ET.Element, package: str, activity: str | None = None) -> dict
     report["title"] = title
     report["venue"] = _first_text(root, S.VENUE_IDS)
     report["show_time"] = _first_text(root, S.SHOW_TIME_IDS)
+    report["sale_time_text"] = _first_text(root, (S.SALE_TIME_ID,))
 
     # 价格区间（详情页头部）
     price_hits = _ids_with_text(root, S.PRICE_RANGE_IDS)

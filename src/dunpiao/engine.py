@@ -5,13 +5,13 @@
   Phase 1 详情页   单次 dump → CTA 容器坐标 → 文案护栏（同一 dump 零成本）→ shell 点击
   Phase 2 入口等待 上游 _wait_for_purchase_entry：0.45s@0.03 快查询；超时回退双击
   Phase 3 SKU 页   单次 dump → 票价卡中心（price_index / ¥价格文本匹配）+ btn_buy_view
-  Phase 4 shell 连点 上游 _shell_price_and_buy_until_confirm：≤0.9s 循环 + 确认页判定
+  Phase 4 SKU 确认：抢票模式从当前页面定位后单击，回流模式沿用批次点击
   Phase 5 订单页   观演人 checkbox 补选 → 全字段核对（金额/张数/场次/观演人）
                    →（--submit）审计记录 → 提交 → 只读结果验证 → 收银台即停
 
 两种模式的区别只在**触发阶段**：
-  抢票（rush）  ：--wait-open 走 clock_sync 倒计时 + prewarm，T0 直点 CTA；
-                  默认 --preselect 开启（预约预选已带入面板，首批只点确定）
+  抢票（rush）  ：--wait-open 走 clock_sync 倒计时，到点重新核对演出及页面；
+                  有可购面板的数量区时，允许复用已选票档
   回流（reflow）：进入 SKU 面板后交给 reflow.watch 周期监听目标票档，
                   缺货登记消失即接管同一套执行链；面板未选档，预选自动关闭
 
@@ -32,7 +32,9 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from decimal import Decimal
+from http.client import RemoteDisconnected
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # 本文件在 src/dunpiao/ 下，项目根 = 上溯三层
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,10 +47,64 @@ from src.dunpiao import coords_cache  # noqa: E402
 from src.dunpiao import reflow  # noqa: E402
 from src.dunpiao import runtime_lock  # noqa: E402
 from src.dunpiao import maoyan as MY  # noqa: E402
+from src.dunpiao import selectors as S  # noqa: E402
 from src.dunpiao.selectors import CTA_CONTAINER_ID  # noqa: E402
 
 POLL_PAGE = 0.2   # 页面态轮询间隔（上游 wait_for_page_state 默认）
 POLL_FAST = 0.05  # 就绪检查轮询间隔（上游 poll_until 默认）
+SALE_TZ = ZoneInfo("Asia/Shanghai")
+SALE_TIME_LABEL = re.compile(r"(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2}):(\d{2})\s*(?:开抢|开售)")
+
+
+def parse_sale_target(value: str, now: datetime.datetime) -> datetime.datetime:
+    if " " in value.strip():
+        return datetime.datetime.strptime(value.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=SALE_TZ)
+    return datetime.datetime.combine(
+        now.astimezone(SALE_TZ).date(),
+        datetime.datetime.strptime(value.strip(), "%H:%M").time(),
+        tzinfo=SALE_TZ,
+    )
+
+
+def rush_detail_issues(rep, cfg, schedule=None, *, require_title=False):
+    if rep["state"] != "detail_page":
+        return [f"当前页面为 {rep['state']}，请打开大麦演出详情页"]
+    issues = []
+    expected_title = (cfg.get("target_title") or "").strip()
+    if expected_title and expected_title != (rep.get("title") or "").strip():
+        issues.append(f"演出不匹配，配置为「{expected_title}」")
+    elif require_title and not expected_title:
+        issues.append("请在 config.local.jsonc 填入已核对的 target_title")
+    if not rep["cta"].get("container_bounds"):
+        issues.append("页面没有可定位的购票入口")
+    label = rep.get("sale_time_text")
+    if schedule and label:
+        match = SALE_TIME_LABEL.search(label)
+        if not match:
+            issues.append(f"无法解析页面开售时间「{label}」")
+        elif tuple(map(int, match.groups())) != (
+            schedule.month, schedule.day, schedule.hour, schedule.minute
+        ):
+            issues.append(f"开售时间不匹配，页面为「{label}」，本次设置为 {schedule:%m-%d %H:%M}")
+    return issues
+
+
+def reservation_panel(root):
+    return any((n.get("text") or "").strip() in S.RESERVATION_TEXT_MARKERS + ("取消预约",)
+               for n in root.iter("node"))
+
+
+def read_hierarchy(d, label, log):
+    """设备关闭连接时，最多重新读取一次页面。"""
+    try:
+        return d.dump_hierarchy()
+    except RemoteDisconnected:
+        log(f"{label}: 页面读取连接中断，重读一次")
+        try:
+            return d.dump_hierarchy()
+        except RemoteDisconnected:
+            log(f"STOP: {label} 页面读取再次断开")
+            raise
 
 
 def _maoyan_order_step(d, r, root_m, info, args) -> int:
@@ -148,14 +204,14 @@ def fast_app_current(d) -> dict:
     `dumpsys window displays | grep mCurrentFocus` 只要 ~90ms，输出同一信息。
     """
     try:
-        out = d.shell(["sh", "-c", "dumpsys window displays | grep -m1 mCurrentFocus"]).output
+        out = d.shell(["sh", "-c", "dumpsys window displays | grep -m1 mCurrentFocus"], timeout=1).output
         m = _FOCUS_RE.search(out or "")
         if m:
             return {"package": m.group("pkg"), "activity": m.group("act")}
     except Exception:
         pass
     try:
-        return fast_app_current(d)
+        return d.app_current()
     except Exception:
         return {"package": None, "activity": ""}
 
@@ -181,7 +237,6 @@ CONFIRM_TEXTS = ("确认购买", "实名观演人", "立即提交")       # 上�
 # 注意：预约态 precapture 抓到的确定是宽「已预约」按钮 (690,2580)，开售态会变位——
 # 抢票热路径一律以开售态固定位为准（录入流程：precapture 后人工校对 buy_xy）
 SALE_BUY_XY = (931, 2580)
-CONFIRM_SUBMIT_XY = (942, 2581)
 
 # ---- buy_button_guard 文案护栏（照抄上游 buy_button_guard.py）----
 SAFE_TEXTS = frozenset({
@@ -191,6 +246,7 @@ SAFE_TEXTS = frozenset({
 })
 BLOCKED_TEXTS = frozenset({
     "预约抢票", "预约", "预售", "即将开抢", "待开售", "未开售", "提交抢票预约",
+    "立即预约", "已预约", "已售罄", "缺货登记", "已结束",
 })
 
 
@@ -201,17 +257,18 @@ def cta_text_guard(root, bounds):
     x1, y1, x2, y2 = bounds
     note = []
     for n in root.iter("node"):
-        text = (n.get("text") or "").strip()
-        if not text:
+        labels = [(n.get(attr) or "").strip() for attr in ("text", "content-desc")]
+        if not any(labels):
             continue
         nb = parse_bounds(n.get("bounds"))
         if not nb:
             continue
         if nb[0] < x2 and nb[2] > x1 and nb[1] < y2 and nb[3] > y1:
-            if text in BLOCKED_TEXTS:
-                return False, f"blocked_text:{text}"
-            if text in SAFE_TEXTS:
-                note.append(f"safe_text:{text}")
+            for label in labels:
+                if label in BLOCKED_TEXTS:
+                    return False, f"blocked_text:{label}"
+                if label in SAFE_TEXTS:
+                    note.append(f"safe_text:{label}")
     return True, ",".join(note) or "no_text"
 
 
@@ -299,10 +356,17 @@ class Runner:
 
     def snap(self, tag: str, pixel: bool = False):
         """一次 dump + 本地解析；像素验证只在 prewarm 决策点做。"""
-        xml = self.d.dump_hierarchy()
+        started = time.monotonic()
+        xml = read_hierarchy(self.d, tag, self.log)
+        dumped = time.monotonic()
         (self.out / f"{tag}.xml").write_text(xml, encoding="utf-8")
         root = ET.fromstring(xml)
-        rep = probe.analyze(root, "cn.damai", fast_app_current(self.d).get("activity", ""))
+        rep = probe.analyze(root, "cn.damai")
+        if rep["state"] == "unknown_or_other":
+            rep = probe.analyze(root, "cn.damai", fast_app_current(self.d).get("activity", ""))
+        elapsed = time.monotonic() - started
+        if elapsed >= 1:
+            self.log(f"{tag}: 页面取样耗时 {elapsed:.3f}s（读取层级 {dumped - started:.3f}s）")
         cta = rep["cta"]
         if pixel and cta.get("container_present") and cta.get("container_bounds"):
             img = self.d.screenshot()
@@ -341,8 +405,11 @@ class Runner:
 
     def tap(self, bounds, label: str) -> None:
         x, y = center(bounds)
+        sent = time.monotonic()
         self.log(f"点击 {label} ({x},{y})")
         shell_taps(self.d, [(x, y)])
+        # 复盘埋点（2026-12-01 赣州）：命令发出（上一行时间戳）与返回分开计时
+        self.log(f"点击返回 {label}（+{(time.monotonic() - sent) * 1000:.0f}ms）")
 
     # ---- Phase 2：入口等待（上游 _wait_for_purchase_entry 0.45s@0.03）----
     def wait_for_purchase_entry(self, timeout: float = 0.45):
@@ -352,15 +419,62 @@ class Runner:
         收敛成 1 个信号后探测本身不再是瓶颈（其余 marker 作兜底）。
         """
         end = time.monotonic() + timeout
+        t_start = time.monotonic()
+        q_ms: list[float] = []   # 复盘埋点：每次选择器查询耗时（ms）
         while time.monotonic() < end:
-            if self.d(resourceId=FLOWLAYOUT).exists:
+            q = time.monotonic()
+            hit = self.d(resourceId=FLOWLAYOUT).exists
+            q_ms.append((time.monotonic() - q) * 1000)
+            if hit:
+                self.log(f"入口探测：第 {len(q_ms)} 次查询命中 FLOWLAYOUT（"
+                         f"明细 {[f'{v:.0f}' for v in q_ms]}ms，"
+                         f"自探测起 {(time.monotonic() - t_start) * 1000:.0f}ms）")
                 return "sku_page"
-            if any(self.d(resourceId=rid).exists for rid in SKU_MARKERS):
+            q = time.monotonic()
+            hit2 = any(self.d(resourceId=rid).exists for rid in SKU_MARKERS[1:])
+            q_ms.append((time.monotonic() - q) * 1000)
+            if hit2:
+                self.log(f"入口探测：第 {len(q_ms)} 次查询命中兑底 marker（"
+                         f"明细 {[f'{v:.0f}' for v in q_ms]}ms，"
+                         f"自探测起 {(time.monotonic() - t_start) * 1000:.0f}ms）")
                 return "sku_page"
-            if confirm_page_ready_u2(self.d):
+            q = time.monotonic()
+            ready = confirm_page_ready_u2(self.d)
+            q_ms.append((time.monotonic() - q) * 1000)
+            if ready:
+                self.log(f"入口探测：{len(q_ms)} 次查询命中订单页（"
+                         f"明细 {[f'{v:.0f}' for v in q_ms]}ms，"
+                         f"自探测起 {(time.monotonic() - t_start) * 1000:.0f}ms）")
                 return "order_confirm_page"
             time.sleep(0.03)
+        self.log(f"入口探测超时：{len(q_ms)} 次查询共 {sum(q_ms):.0f}ms")
         return None
+
+    def wait_sale_flip(self, budget: float = 3.0):
+        """T0 等翻转：轮询 SALE_TIME_ID 消失，翻转后由调用方走整页 dump 核对。
+
+        实测（2026-12-01 温岚真机，逐查询计时）：u2 单元素 .info 代价
+        ~100-300ms/次，比整页 dump（~256ms）还慢——逐元素查询替代 dump
+        的思路不成立；唯一便宜的是 .exists 布尔查询（~0ms/次）。
+        故 T0 只用它等翻转，翻转后仍走整页 dump（全部护栏保留）。
+        """
+        deadline = time.monotonic() + budget
+        polls = 0
+        t_start = time.monotonic()
+        while time.monotonic() < deadline:
+            try:
+                if not self.d(resourceId=S.SALE_TIME_ID).exists:
+                    if polls:
+                        self.log(f"s1: T0 翻转确认（{polls} 次轮询，"
+                                 f"{(time.monotonic() - t_start) * 1000:.0f}ms）")
+                    return True
+            except Exception as e:
+                self.log(f"s1: T0 翻转轮询异常（{type(e).__name__}: {e}）——交整页核对")
+                return True
+            polls += 1
+            time.sleep(0.03)
+        self.log("s1: T0 翻转轮询超时——交整页核对判断")
+        return False
 
     # ---- Phase 3：SKU 单 dump 取票价+确定按钮双坐标（上游 price_selector 同款）----
     # 优先按价格文本匹配（开售后票卡有 ¥380 文本，比索引可靠；实测教训
@@ -386,9 +500,7 @@ class Runner:
                         texts = " ".join(
                             (k.get("text") or "") for k in c.iter("node")
                         )
-                        if target in texts and re.search(
-                            r"[¥￥]\s*" + re.escape(target), texts
-                        ):
+                        if re.search(r"[¥￥]\s*" + re.escape(target) + r"(?![\d.])", texts):
                             b = parse_bounds(c.get("bounds") or "")
                             if b and on_screen(b, self.w, self.h):
                                 price_xy = center(b)
@@ -398,6 +510,54 @@ class Runner:
                     if b and on_screen(b, self.w, self.h):
                         price_xy = center(b)
         return price_xy, buy_xy
+
+    def confirm_rush_sku(self, root, rep, price_xy, *, preselect):
+        self.tier_unavailable = False   # 每轮重置（回流多轮共用 Runner）
+        if not self.rush_sku_ready(root, rep):
+            return False
+        preselected = preselect and any(
+            n.get("resource-id") == S.QUANTITY_CONTAINER_ID for n in root.iter("node")
+        )
+        if not preselected:
+            price_bounds = None
+            for panel in root.iter("node"):
+                if panel.get("resource-id") not in S.PRICE_PANEL_CONTAINER_IDS:
+                    continue
+                for card in panel:
+                    bounds = parse_bounds(card.get("bounds"))
+                    if bounds and card.get("clickable") == "true" and center(bounds) == price_xy:
+                        price_bounds = bounds
+                        break
+                if price_bounds:
+                    break
+            if not price_bounds:
+                self.log("STOP: 当前页面无法核实目标票档范围")
+                return False
+            if reflow.tier_is_unavailable(root, price_bounds):
+                self.tier_unavailable = True   # 独立终止原因（复盘 2026-12-01）
+                self.log("STOP: 目标票档当前不可购")
+                return False
+            self.tap(price_bounds, "当前面板票档")
+            root, rep = self.snap("s2_after_select")
+            if not self.rush_sku_ready(root, rep):
+                return False
+        buy = next((n for n in root.iter("node") if n.get("resource-id") == BTN_BUY
+                    and n.get("enabled") == "true"), None)
+        bounds = parse_bounds(buy.get("bounds")) if buy is not None else None
+        if not bounds or not on_screen(bounds, self.w, self.h):
+            self.log("STOP: 当前票档页没有可定位的确定按钮")
+            return False
+        self.tap(bounds, "当前面板确定")
+        return self.fast_poll(lambda: confirm_page_ready_u2(self.d), "s2_confirm", timeout=3.0)
+
+    def rush_sku_ready(self, root, rep):
+        if reservation_panel(root):
+            self.log("STOP: 票档面板仍处于预约态")
+            return False
+        if rep["state"] != "sku_page":
+            self.log(f"STOP: 当前票档面板未就绪（{rep['state']}）")
+            return False
+        return True
 
     # ---- Phase 4：shell 批量连点直到确认页（上游 ≤0.9s 循环）----
     # 注：上游原版是 [票价, 确定, 确定] 三连点；本实现改为 [票价, 确定]
@@ -451,37 +611,133 @@ class Runner:
             pass
         return False
 
+    def prepare_rush_order(self, root, rep, users):
+        """在同一页取订单字段和实名勾选状态，需要时补勾一次。"""
+        if len(users) != 1:
+            self.log("STOP: 当前开售流程需要配置一位目标观演人")
+            return None
+        user = users[0]
+
+        def ready(rt, report):
+            return (
+                report["state"] == "order_confirm_page"
+                and order_fields_ready(report)
+                and any(name == user for name, _ in attendee_boxes(rt))
+            )
+
+        if not ready(root, rep):
+            root, rep = self.wait_until(ready, "s3_load", timeout=3.0, poll_interval=POLL_FAST)
+            if root is None:
+                self.log("STOP: 订单字段或目标观演人未就绪")
+                return None
+        self.mark("order_snapshot_ready")
+        if rep["order"]["quantity_text"] != "×1张" or attendee_required_count(root, users) != 1:
+            self.log("STOP: 订单张数或应选观演人数与单张订单不一致")
+            return None
+
+        def checked_only(rows):
+            return (
+                sum(name == user for name, _ in rows) == 1
+                and [name for name, n in rows if n.get("checked") == "true"] == [user]
+            )
+
+        rows = attendee_boxes(root)
+        matches = [n for name, n in rows if name == user]
+        if len(matches) != 1:
+            self.log("STOP: 目标观演人行无法唯一定位")
+            return None
+        if checked_only(rows):
+            self.log(f"s3: 观演人 1/{len(rows)} 已勾选（页面快照）")
+            return root, rep
+        if any(n.get("checked") == "true" for _, n in rows):
+            self.log("STOP: 订单页勾选了其他观演人")
+            return None
+        target = matches[0]
+        bounds = parse_bounds(target.get("bounds"))
+        if target.get("checked") != "false" or target.get("enabled") != "true" or not (
+            bounds and on_screen(bounds, self.w, self.h)
+        ):
+            self.log("STOP: 目标观演人控件不可用")
+            return None
+        pre = recovery.inspect_transient_failure(root, "cn.damai", "")
+        if pre["manual_verification"] or pre["pending_order"] or pre["transient"] or any(
+            n.get("resource-id") == "cn.damai:id/id_boot_action_agree"
+            for n in root.iter("node")
+        ):
+            self.log("STOP: 订单页有需要人工处理的提示")
+            return None
+
+        self.tap(bounds, "勾选目标观演人")
+        self.mark("attendee_tap")
+        root, rep = self.wait_until(
+            lambda rt, report: ready(rt, report) and checked_only(attendee_boxes(rt)),
+            "s3_attendee", timeout=2.0, poll_interval=POLL_FAST,
+        )
+        if root is None:
+            self.log("STOP: 未确认目标观演人已勾选")
+            return None
+        self.log("s3: 已从新页面确认目标观演人勾选成功")
+        return root, rep
+
     # ---- Phase 5 前置：观演人 checkbox 补选（上游 _finish_confirm）----
     def finish_attendees(self, required: int | None = None) -> tuple[int, int, int]:
         """返回 (checkbox 总数, 已勾选数, shell 兜底次数)。只点未勾选的。
 
         上游 attendee_selector：只补选到 required_count 个（从第一个未勾选开始），
         避免多选导致订单人数/金额错位（多选会被金额闸门拦下，但白跑一轮）。
+
+        订单页刚打开时观演人区块仍在异步加载：count 与 info 之间页面重排
+        会抛 UiObjectNotFoundError（2026-11-30 周传雄、12-01 温岚实测裸崩，
+        两次都死在链路全通的最后一步）。等元素稳定 + 瞬态失败有界重取，
+        不引入新机制。
         """
-        boxes = self.d(resourceId=CHECKBOX)
-        n = boxes.count
-        shell_fb = 0
-        picked = 0
-        for i in range(n):
-            el = boxes[i]
-            if el.info.get("checked"):
-                continue
-            if required is not None and picked >= required:
-                break
+        deadline = time.monotonic() + 2.0
+        while True:
             try:
-                el.click()  # 上游元素点击优先
+                boxes = self.d(resourceId=CHECKBOX)
+                n = boxes.count
+                if n == 0 and required and time.monotonic() < deadline:
+                    time.sleep(0.2)   # 实名订单：checkbox 迟到比缺失更常见
+                    continue
+                shell_fb = 0
+                picked = 0
+                for i in range(n):
+                    el = boxes[i]
+                    if el.info.get("checked"):
+                        continue
+                    if required is not None and picked >= required:
+                        break
+                    try:
+                        el.click()  # 上游元素点击优先
+                    except Exception:
+                        pass
+                    picked += 1
+                    if not el.info.get("checked"):
+                        # 本机实证：HyperOS 拒 u2 无障碍点击（click 成功但 checked 不变）
+                        b = el.info["bounds"]
+                        shell_taps(self.d, [center((b["left"], b["top"], b["right"], b["bottom"]))])
+                        shell_fb += 1
+                checked = sum(
+                    1 for i in range(n) if boxes[i].info.get("checked")
+                ) if n else 0
+                return n, checked, shell_fb
             except Exception:
-                pass
-            picked += 1
-            if not el.info.get("checked"):
-                # 本机实证：HyperOS 拒 u2 无障碍点击（click 成功但 checked 不变）
-                b = el.info["bounds"]
-                shell_taps(self.d, [center((b["left"], b["top"], b["right"], b["bottom"]))])
-                shell_fb += 1
-        checked = sum(
-            1 for i in range(n) if boxes[i].info.get("checked")
-        ) if n else 0
-        return n, checked, shell_fb
+                # 页面重排/元素瞬时消失：重数重读；超过有界期限才放行异常
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+
+
+def attendee_boxes(root):
+    """从实名列表的同一行关联姓名与复选框，保留未知行以检出额外勾选。"""
+    rows = []
+    for parent in root.iter("node"):
+        name_node = parent.find("./node[@resource-id='cn.damai:id/text_name']")
+        name = (name_node.get("text") or "").strip() if name_node is not None else None
+        for node in parent.findall(f"./node[@resource-id='{CHECKBOX}']"):
+            if node.get("visible-to-user") != "false":
+                rows.append((name, node))
+    return rows
 
 
 def attendee_required_count(root, users) -> int:
@@ -530,16 +786,15 @@ def add_common_args(ap) -> None:
     )
     ap.add_argument(
         "--precapture", action="store_true",
-        help="开售前预抓坐标：CTA→面板→票价/确定坐标→写缓存→BACK，不连点不下单；"
-             "开售后 T0 全程零 dump",
+        help="采集当前页面坐标后返回详情页，供排查用",
     )
     ap.add_argument(
         "--preselect", dest="preselect", action="store_true", default=None,
-        help="预约预选已设置：首批只点确定不点票价（抢票默认开，回流默认关）",
+        help="允许复用已选票档（抢票默认开，回流默认关）",
     )
     ap.add_argument(
         "--no-preselect", dest="preselect", action="store_false",
-        help="关闭预选直点（首批连点含票价+确定）",
+        help="关闭预选复用，重新选择目标票档",
     )
     ap.add_argument(
         "--session-index", type=int, default=None,
@@ -555,12 +810,16 @@ def add_common_args(ap) -> None:
 def add_rush_args(ap) -> None:
     """抢票（开售）模式参数。"""
     ap.add_argument(
+        "--check-only", action="store_true",
+        help="只读核对大麦当前演出和开售时间后退出，不倒计时或点击",
+    )
+    ap.add_argument(
         "--wait-open", metavar="HH:MM|YYYY-MM-DD HH:MM",
         help="开售等待：开售时刻前只在详情页待命，到点后才开始点击",
     )
     ap.add_argument(
         "--countdown-lead-ms", type=int, default=3000,
-        help="开售前多少毫秒进入 prewarm 窗口（上游 countdown_lead_ms 默认 3000）",
+        help="保留参数以兼容旧命令，现从当前页面重新定位",
     )
     ap.add_argument(
         "--ignore-clock-trust", action="store_true",
@@ -590,9 +849,24 @@ def add_reflow_args(ap) -> None:
 
 
 def run(args, mode: str = "rush") -> int:
+    try:
+        return _run(args, mode)
+    except RemoteDisconnected:
+        print("STOP: 设备连接断开。如已点击提交，请先在 App 查看订单状态。")
+        return 1
+
+
+def _run(args, mode: str) -> int:
     """执行一次完整流程。mode: "rush"（开售抢票）/ "reflow"（回流蹲守）。"""
     args.reflow_watch = (mode == "reflow")
     args.wait_open = getattr(args, "wait_open", None) if mode == "rush" else None
+    check_only = mode == "rush" and getattr(args, "check_only", False)
+    if check_only and (args.submit or args.clear_record or args.precapture or args.capture_coords):
+        print("STOP: --check-only 不能与提交、清理记录或采集坐标一起使用")
+        return 2
+    if getattr(args, "simulate", False) and args.submit:
+        print("STOP: --simulate 不能与 --submit 一起使用")
+        return 2
     if args.preselect is None:
         # 抢票/预约场景默认预选直点；回流场景面板未选档（底部 ¥0），必须显式点票价
         args.preselect = not args.reflow_watch
@@ -623,8 +897,41 @@ def run(args, mode: str = "rush") -> int:
               "先停掉它（kill <pid>）再重跑")
         return 1
     d = u2.connect(args.serial)
-    platform = "maoyan" if fast_app_current(d).get("package") == MY.PACKAGE else "damai"
+    foreground = fast_app_current(d)
+    package = foreground.get("package")
+    if package not in ("cn.damai", MY.PACKAGE):
+        print("STOP: 当前前台应用不是大麦或猫眼")
+        return 1
+    platform = "maoyan" if package == MY.PACKAGE else "damai"
     cfg = json.loads(re.sub(r"//[^\n]*", "", (ROOT / "config.local.jsonc").read_text("utf-8")))
+    expected_session = args.expect_session_date or (cfg.get("date") if mode == "rush" else None)
+    requested_sale = args.wait_open or (cfg.get("sell_start_time") if check_only else None)
+    schedule = None
+    if requested_sale:
+        try:
+            schedule = parse_sale_target(requested_sale, datetime.datetime.now(SALE_TZ))
+        except (TypeError, ValueError, AttributeError):
+            print(f"STOP: 无法解析开售时刻 {requested_sale!r}（支持 HH:MM 或 YYYY-MM-DD HH:MM）")
+            return 2
+    if check_only:
+        if platform != "damai":
+            print("STOP: --check-only 目前仅支持大麦详情页")
+            return 1
+        root = ET.fromstring(read_hierarchy(d, "check-only", print))
+        rep = probe.analyze(root, package, foreground.get("activity"))
+        print(f"当前演出：{rep.get('title') or '未识别'}")
+        print(f"页面开售：{rep.get('sale_time_text') or '未显示'}")
+        if rep["preset_banner"]["present"]:
+            print("预选：页面有设置入口，当前快照无法确认预选是否已完成")
+        issues = rush_detail_issues(rep, cfg, schedule, require_title=True)
+        for issue in issues:
+            print(f"STOP: {issue}")
+        if not issues:
+            print("RESULT: 当前详情页与已填写的演出配置一致")
+        return 1 if issues else 0
+    if mode == "rush" and platform == "damai" and args.submit and not reflow.normalize_date(expected_session):
+        print("STOP: 请确认目标场次日期，填入 config.local.jsonc 的 date 或 --expect-session-date")
+        return 2
     # 上游 orchestrator.py:922 —— 关闭 u2 内部等待，避免隐式阻塞
     d.settings["wait_timeout"] = 0
     d.settings["operation_delay"] = (0, 0)
@@ -656,19 +963,21 @@ def run(args, mode: str = "rush") -> int:
             r.log("STOP: 未回到猫眼详情页")
             return 1
     cache_ok = False
+    immediate_detail = None
     if platform != "maoyan":
         # 大麦 s0：缓存校验 + probe 状态判定 + BACK 阶梯
         cache = None if args.no_cache else coords_cache.load(ROOT, args.cache_key)
-        cache_ok = bool(
+        cache_shape_ok = bool(
             cache
             and cache.get("screen") == [r.w, r.h]
             and cache.get("price_index") == r.price_index
             and all(point_on_screen(cache.get(k), r.w, r.h)
                     for k in ("cta_xy", "price_xy", "buy_xy"))
         )
+        cache_ok = cache_shape_ok
         if cache and not cache_ok:
             r.log("s0: 坐标缓存校验未过（屏尺寸/price_index/坐标屏内）——走 dump 路径")
-        if cache_ok and "ProjectDetailActivity" in fast_app_current(d).get("activity", ""):
+        if mode != "rush" and cache_ok and "ProjectDetailActivity" in fast_app_current(d).get("activity", ""):
             r.log("s0: 详情页（activity 快查）+ 缓存校验通过，跳过 dump")
         else:
             cache_ok = False
@@ -688,23 +997,21 @@ def run(args, mode: str = "rush") -> int:
             if rep.get("state") != "detail_page":
                 r.log(f"STOP: 不在详情页（state={rep.get('state')}）——请手动打开目标演出详情页后重跑")
                 return 1
-            # 恢复到详情页后，缓存校验依然成立（屏尺寸/price_index/坐标已验过）
-            if cache:
-                cache_ok = True
-        # T0 直点坐标在这里定下来（此刻页面静止，查询安全）；开售瞬间不再查询
-        startup_cta_bounds = None
-        if cache_ok and cache:
-            cx, cy = cache["cta_xy"]
-            startup_cta_bounds = [cx - 1, cy - 1, cx + 1, cy + 1]
-        else:
-            root0, rep0 = r.snap("s0_cta")
-            startup_cta_bounds = rep0["cta"].get("container_bounds")
-            if startup_cta_bounds:
-                r.log(f"s0: CTA 坐标已记（{startup_cta_bounds}）——T0 直点用，开售瞬间零查询")
+            # 恢复页面不能把尺寸、索引或坐标校验失败的缓存重新标成可信。
+            cache_ok = cache_shape_ok
+        if mode == "rush":
+            issues = rush_detail_issues(rep, cfg, schedule, require_title=args.submit or bool(schedule))
+            if issues:
+                for issue in issues:
+                    r.log(f"STOP: {issue}")
+                return 1
+            r.log(f"s0: 当前演出「{rep['title']}」，页面开售={rep['sale_time_text'] or '未显示'}")
+            # 开售页和预约页布局不同，抢票模式每次从当前页面重新定位。
+            cache_ok = False
+            if schedule is None:
+                immediate_detail = root, rep
 
-    # ---- 0.4) 预抓坐标（开售前跑一次，把 SKU 坐标固化进缓存）----
-    # 目的：开售后 T0 全程零 dump。实测进面板后那次 dump 会撞滑入动画，
-    # 多花 0.6s（11:33 演习 0.758s vs 11:12 的 0.173s）。
+    # ---- 0.4) 采集当前页面坐标，供排查布局差异 ----
     if args.precapture:
         if platform == "maoyan":
             r.log("STOP: --precapture 暂只支持大麦（猫眼每轮文本定位）")
@@ -741,33 +1048,19 @@ def run(args, mode: str = "rush") -> int:
             "price_xy": list(price_xy), "buy_xy": list(buy_xy),
             "screen": [r.w, r.h], "price_index": r.price_index,
         })
-        r.log(f"RESULT: ✅ 坐标已固化 price={price_xy} buy={buy_xy} "
-              f"cta={cxy}（key={args.cache_key}）——开售时 T0 全程零 dump")
+        r.log(f"RESULT: ✅ 当前页面坐标已记录 price={price_xy} buy={buy_xy} "
+              f"cta={cxy}（key={args.cache_key}）")
         d.adb_device.shell("input keyevent 4")
         time.sleep(0.6)
         return 0
 
-    # ---- 0.5) 开售等待模式（上游 wait_for_sale_start 骨架：clock_sync + lead 轮询）----
-    prewarm_ok = False
-    if args.wait_open:
-        raw = args.wait_open
-        try:
-            rough_wall = datetime.datetime.now().astimezone()
-            if len(raw) > 5:
-                naive = datetime.datetime.strptime(raw, "%Y-%m-%d %H:%M")
-            else:
-                # strptime("%H:%M") 默认年份 1900（实测踩坑：目标落到过去、倒计时为负）
-                naive = datetime.datetime.combine(
-                    rough_wall.date(), datetime.datetime.strptime(raw, "%H:%M").time()
-                )
-        except ValueError:
-            r.log(f"STOP: 无法解析开售时刻 {raw!r}（支持 HH:MM 或 YYYY-MM-DD HH:MM）")
-            return 1
+    # ---- 0.5) 开售等待 ----
+    if schedule:
         obs = clock_sync.sample_clock()
         # anchor 两采样点必须紧邻且在 sample_clock 之后（实测踩坑：晚 1.77s）
         anchor_wall = datetime.datetime.now().astimezone()
         anchor_mono = time.monotonic()
-        target = naive.replace(tzinfo=anchor_wall.tzinfo)
+        target = schedule
         if target <= anchor_wall:
             # 开售时刻已过：不再归到明天（2026-11-25 演习踩坑：采样耗时 17s，
             # 10:10 被归到次日 10:10，静默挂 24h）。HH:MM 一律指今天，
@@ -782,43 +1075,12 @@ def run(args, mode: str = "rush") -> int:
             r.log("STOP: 时钟信任 severe（未同步/偏移过大）——默认拒绝；"
                   "确信无误可用 --ignore-clock-trust")
             return 1
-        lead = args.countdown_lead_ms / 1000.0
-        while True:
-            remaining = dl.remaining_seconds(time.monotonic())
-            if remaining <= lead:
-                break
-            time.sleep(min(0.05, remaining - lead))
-        prewarm_bounds = startup_cta_bounds if args.wait_open else None
-        if platform == "maoyan":
-            while True:
-                remaining = dl.remaining_seconds(time.monotonic())
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.05, remaining))
-            r.log("wait-open: 到点（猫眼，无 prewarm）")
-            prewarm_ok = False
-        else:
-            # 开售热路径零设备查询（2026-11-23 两次实战教训）：
-            # T0-3s 做的任何 u2/dumpsys 查询，在页面从预约态翻到开售态期间
-            # 可能阻塞 20-30s（实测 22.8s / 30s+），直接错过开售。
-            # 坐标一律用 s0 阶段（页面静止时）记下的 CTA 坐标。
-            if prewarm_bounds:
-                prewarm_ok = True
-                r.log(f"wait-open: T0 直点就绪（坐标 {prewarm_bounds}，来自 s0；"
-                      "开售瞬间零查询）")
-            else:
-                prewarm_ok = False
-                r.log("wait-open: 无可用 CTA 坐标——T0 后走验证路径")
         while True:
             remaining = dl.remaining_seconds(time.monotonic())
             if remaining <= 0:
                 break
             time.sleep(min(0.05, remaining))
-        r.log("wait-open: 到点，进入点击窗口")
-        # T0 直点前廉价闸门（上游 _scheduled_sale_click_gate 思路）：只验 activity
-        # 注：上游此处有 _scheduled_sale_click_gate（activity 校验），本实现**去掉**：
-        # T0 那一刻任何设备查询都可能阻塞（2026-11-23 实测 20-30s），而坐标来自
-        # s0 阶段、点击是盲点，多一次校验只增加错过开售的风险。
+        r.log("wait-open: 到点，重新核对当前页面")
 
     # ---- 回流票监听模式外层轮次（上游 run_with_retry 轮次模型）----
     # 非回流模式恰好跑一轮；回流模式下本轮提交后售罄（可重试失败）→ 回监听继续蹲；
@@ -910,27 +1172,11 @@ def run(args, mode: str = "rush") -> int:
                 return 1
             return _maoyan_order_step(d, r, root_m, MY.page_info(root_m), args)
 
-        # ---- Phase 1+2：CTA 点击（prewarm T0 直点 > 缓存坐标 > 单 dump）+ 入口等待 ----
+        # ---- Phase 1+2：重新检查详情页并等待目标面板 ----
         entered_order = False
         entry = None
         fresh_cta = None
-        if args.wait_open and prewarm_ok:
-            cta_b = prewarm_bounds or (cache["cta_xy"] and [
-                cache["cta_xy"][0] - 1, cache["cta_xy"][1] - 1,
-                cache["cta_xy"][0] + 1, cache["cta_xy"][1] + 1,
-            ])
-            r.tap(cta_b, "详情页购票 CTA（prewarm T0 直点）")
-            r.mark("cta_tap")
-            fresh_cta = center(cta_b)
-            r.mark("s0_ready")
-            # T0 驻留锚点 = CTA 点击时刻（不是入口确认时刻）：翻转期入口探测本身
-            # 要 0.3-0.5s，再叠加 0.4s 驻留会把首击拖到 T+0.9（2026-11-25 实测）。
-            # 驻留从点击起算 0.4s，探测剩余时间自然覆盖；首击若被吞由连点补击兜住
-            r.marks_entry = time.monotonic()
-            entry = r.wait_for_purchase_entry(3.0)
-            if entry is None:
-                r.log("wait-open: T0 直点未进页，回退 Phase1 验证路径")
-        elif cache_ok:
+        if cache_ok:
             xy = tuple(cache["cta_xy"])
             r.log(f"s1: 缓存 CTA 坐标 {xy} 直点（跳过 dump；入口轮询+订单核对兜底）")
             shell_taps(d, [xy])
@@ -943,8 +1189,24 @@ def run(args, mode: str = "rush") -> int:
             if entry is None:
                 r.log("s1: 缓存坐标未进页，回退 dump 路径")
         if entry is None:
-            # 上游 rush_preselect_and_buy_via_xml：单 dump → CTA 坐标 → shell 点击
-            root, rep = r.snap("s1_detail")
+            if mode == "rush" and schedule and not args.capture_coords:
+                # T0 等翻转（实测：.exists ~0ms/次；逐元素 .info 比整页 dump 还慢）
+                r.wait_sale_flip()
+            root, rep = immediate_detail or r.snap("s1_detail")
+            if mode == "rush":
+                if schedule and rep.get("sale_time_text"):
+                    root, rep = r.wait_until(
+                        lambda rt, p: p["state"] != "detail_page" or not p.get("sale_time_text"),
+                        "s1_sale_state", timeout=3.0, poll_interval=POLL_PAGE,
+                    )
+                if root is None or rep.get("sale_time_text"):
+                    r.log("STOP: 详情页仍显示开售倒计时或预约时间")
+                    return 1
+                issues = rush_detail_issues(rep, cfg, require_title=args.submit or bool(schedule))
+                if issues:
+                    for issue in issues:
+                        r.log(f"STOP: {issue}")
+                    return 1
             cta_b = rep["cta"].get("container_bounds")
             if not cta_b:
                 r.log("STOP: 详情页未找到购票 CTA 容器")
@@ -958,8 +1220,8 @@ def run(args, mode: str = "rush") -> int:
             r.tap(cta_b, "详情页购票 CTA")
             r.mark("cta_tap")
             fresh_cta = center(cta_b)
-            entry = r.wait_for_purchase_entry(0.45)
-            if entry is None:
+            entry = r.wait_for_purchase_entry(3.0 if mode == "rush" else 0.45)
+            if entry is None and mode != "rush":
                 # 上游 _open_purchase_panel 回退：shell 双击再等一次
                 r.log("s1: 入口等待超时，回退 CTA 双击重试")
                 shell_taps(d, [center(cta_b), center(cta_b)])
@@ -1016,13 +1278,15 @@ def run(args, mode: str = "rush") -> int:
                 # 实测（2026-11-18）：入口确认后 ~1ms 连点被页面吞掉（3/4 失败），
                 # dump 路径天然时延 0.35-1.2s 从未失败；补足到「入口后 0.4s」驻留，
                 # 入口探测本身已耗时则不再等（避免 0.9s 探测 + 0.4s 驻留叠加）。
-                # T0 直点路径 marks_entry 已在 CTA 点击时刻赋值（见 Phase1+2）
                 elapsed = time.monotonic() - getattr(r, "marks_entry", 0.0)
                 if elapsed < 0.4:
                     time.sleep(0.4 - elapsed)
                 r.mark("settle_done")
             if price_xy is None:
                 root, rep = r.snap("s2_sku")
+                if mode == "rush" and reservation_panel(root) and not args.capture_coords:
+                    r.log("STOP: 票档面板仍处于预约态")
+                    return 1
                 price_xy, buy_xy = r.sku_coords(root, r.target_price)
                 if price_xy is None:
                     # 上游 price_selector：卡片可能未加载完，0.3s 后重 dump 一次
@@ -1039,6 +1303,7 @@ def run(args, mode: str = "rush") -> int:
                     )
                     if tb is not None:
                         price_xy, buy_xy = r.sku_coords(root, r.target_price)
+                        rep = probe.analyze(root, "cn.damai")
                         cache_ok = False  # 面板已重选场次，旧缓存坐标不可信
                 if price_xy is None or buy_xy is None:
                     r.log(f"STOP: SKU 坐标缺失（price_index={r.price_index}，"
@@ -1055,12 +1320,16 @@ def run(args, mode: str = "rush") -> int:
                       "未连点未进单")
                 return 0
             r.mark("coords_ready")
-            confirmed = r.shell_price_and_buy_until_confirm(
-                None if args.preselect else price_xy, buy_xy
-            )
+            if mode == "rush":
+                path = "当前面板单击"
+                confirmed = r.confirm_rush_sku(root, rep, price_xy, preselect=args.preselect)
+            else:
+                path = "shell批量连点"
+                confirmed = r.shell_price_and_buy_until_confirm(
+                    None if args.preselect else price_xy, buy_xy
+                )
             r.mark("batch1_done")
-            path = "shell批量连点" + ("（预选直点确定）" if args.preselect else "")
-            if not confirmed and cache_ok and list(price_xy) == cache["price_xy"]:
+            if not confirmed and mode != "rush" and cache_ok and list(price_xy) == cache["price_xy"]:
                 # 自愈：入口即连点可能被页面吞掉（实测 ~1/3 概率）——重测坐标；
                 # 坐标没变也再连点一轮：此时距入口 ~1.5s，是 dump 路径屡试
                 # 不爽的时延区；仍失败才走元素回退
@@ -1075,7 +1344,7 @@ def run(args, mode: str = "rush") -> int:
                         confirmed = True
                         path = "shell连点（重测后）"
                     r.mark("batch2_done")
-            if not confirmed:
+            if not confirmed and mode != "rush":
                 r.log("s2: shell 路未确认，元素点击回退")
                 price_ok = True if args.preselect else r.element_click_price()
                 if price_ok and r.element_click_buy():
@@ -1088,7 +1357,10 @@ def run(args, mode: str = "rush") -> int:
                 if path == "shell批量连点":
                     path = "元素点击回退"
             if not confirmed:
-                r.log("STOP: 确认页未出现（连点+重测+元素回退均超时）——可能票档不可选/弹窗拦截")
+                if getattr(r, "tier_unavailable", False):
+                    r.log("STOP: 目标票档不可购（缺货/未放票）——本轮未点票档、确定或提交")
+                    return 1
+                r.log("STOP: 确认页未出现")
                 return 1
             r.mark("order_confirm")
             r.log(f"s2: 到达订单确认页（{path}）")
@@ -1102,24 +1374,29 @@ def run(args, mode: str = "rush") -> int:
 
         # ---- Phase 5：观演人 checkbox 补选（上游 _finish_confirm）→ 全字段核对 ----
         root, rep = r.snap("s2_after")
-        if rep["state"] != "order_confirm_page":
-            r.log(f"STOP: 确认后状态异常（state={rep['state']}）")
-            return 1
-        # 需要几位观演人（上游 attendee_selector：优先「仅需选择 N 位」）
+        r.mark("order_first_snapshot")
         users_cfg = [u.strip() for u in (cfg.get("users") or []) if isinstance(u, str) and u.strip()]
-        required_attendees = attendee_required_count(root, users_cfg)
-        # checkbox 状态直读已有快照：全勾则跳过 u2 逐个 .info（实测省 ~0.8s）
-        cb_states = [n.get("checked") == "true" for n in root.iter("node")
-                     if (n.get("resource-id") or "") == CHECKBOX]
-        if cb_states and all(cb_states):
-            n_box = checked = len(cb_states)
-            shell_fb = 0
-            r.log(f"s3: 观演人 checkbox {checked}/{n_box} 已勾选（XML 直读）")
+        if mode == "rush":
+            prepared = r.prepare_rush_order(root, rep, users_cfg)
+            if prepared is None:
+                return 1
+            root, rep = prepared
+            required_attendees = attendee_required_count(root, users_cfg)
+            checked = sum(n.get("checked") == "true" for _, n in attendee_boxes(root))
         else:
-            n_box, checked, shell_fb = r.finish_attendees(required=required_attendees or None)
-            r.log(f"s3: 观演人 checkbox {checked}/{n_box} 已勾选"
-                  + (f"（元素点击失效 {shell_fb} 个→shell 兜底）" if shell_fb else ""))
-        # 首帧字段已齐则复用 s2_after 快照核对，免重复 dump
+            if rep["state"] != "order_confirm_page":
+                r.log(f"STOP: 确认后状态异常（state={rep['state']}）")
+                return 1
+            required_attendees = attendee_required_count(root, users_cfg)
+            cb_states = [n.get("checked") == "true" for n in root.iter("node")
+                         if n.get("resource-id") == CHECKBOX]
+            if cb_states and all(cb_states):
+                checked = len(cb_states)
+                r.log(f"s3: 观演人 checkbox {checked}/{checked} 已勾选（XML 直读）")
+            else:
+                n_box, checked, shell_fb = r.finish_attendees(required=required_attendees or None)
+                r.log(f"s3: 观演人 checkbox {checked}/{n_box} 已勾选"
+                      + (f"（元素点击失效 {shell_fb} 个→shell 兜底）" if shell_fb else ""))
         r.mark("attendees_done")
         if not order_fields_ready(rep):
             root, rep = r.wait_until(
@@ -1127,16 +1404,19 @@ def run(args, mode: str = "rush") -> int:
                 "s3_load", timeout=3.0, poll_interval=POLL_FAST,
             )
         if root is None:
-            r.log(f"STOP: 订单字段未在有界时间内就绪（order={rep.get('order')}）")
+            r.log(f"STOP: 订单字段未在有界时间内就绪（order={(rep or {}).get('order')}）")
             return 1
         order = rep["order"]
         m = re.fullmatch(r"¥\s*([\d,]+(?:\.\d{1,2})?)", order.get("total_price_text") or "")
         amount = Decimal(m.group(1).replace(",", "")) if m else None
-        users = [u.strip() for u in (cfg.get("users") or []) if isinstance(u, str) and u.strip()]
-        page_names = [
-            (n.get("text") or "").strip()
-            for n in root.iter("node") if (n.get("text") or "").strip() in users
-        ]
+        users = users_cfg
+        if mode == "rush":
+            page_names = [name for name, n in attendee_boxes(root) if n.get("checked") == "true"]
+        else:
+            page_names = [
+                (n.get("text") or "").strip()
+                for n in root.iter("node") if (n.get("text") or "").strip() in users
+            ]
         checks = {
             "submit_button_visible": bool(order.get("submit_button")),
             "quantity": order.get("quantity_text"),
@@ -1148,18 +1428,16 @@ def run(args, mode: str = "rush") -> int:
             "attendees_checked_match": (not users_cfg and not required_attendees)
             or checked >= max(required_attendees, len(users_cfg)),
         }
-        # 场次护栏（两级面板防错场次）：订单页文本必须含目标日期
-        if args.expect_session_date:
-            order_texts = [
-                (n.get("text") or "").strip() for n in root.iter("node")
-            ]
-            checks["session_date"] = args.expect_session_date
-            # 归一化后再比：配置写 11-28、订单页显示 2026.11.28 也算过
-            # （2026-11-25 实战因横杠/点号不一致拦停正确订单）
-            norm = lambda s: (s or "").replace("-", ".")
-            checks["session_date_match"] = any(
-                norm(args.expect_session_date) in norm(t) for t in order_texts
-            )
+        if expected_session:
+            normalized_session = reflow.normalize_date(expected_session)
+            page_dates = {
+                reflow.normalize_date(t)
+                for n in root.iter("node")
+                if (t := (n.get("text") or "").strip())
+                and re.fullmatch(r"(?:\d{4}[./-])?\d{1,2}[./-]\d{1,2}\s+\d{1,2}:\d{2}", t)
+            }
+            checks["session_date"] = expected_session
+            checks["session_date_match"] = bool(normalized_session and page_dates == {normalized_session})
         ok = all((checks["submit_button_visible"], checks["quantity"] == "×1张",
                   checks["amount_match"], checks["attendees_match"],
                   checks["attendees_checked_match"],
@@ -1179,9 +1457,7 @@ def run(args, mode: str = "rush") -> int:
         # ---- 3.5) 提交前 overlay 筛查（上游 _submit_order_fast 同构；复用核对
         # dump 零额外耗时）：验证/待支付弹窗即停不提交；瞬时错误先恢复再提交。
         # 防的是「弹窗已在屏上时盲点提交」（点击会落在弹窗层而非提交按钮）----
-        pre = recovery.inspect_transient_failure(
-            root, "cn.damai", fast_app_current(d).get("activity", "")
-        )
+        pre = recovery.inspect_transient_failure(root, "cn.damai", "")
         # 授权弹窗（上游 probe_consent_dialog 同构：资源 ID 直查，非文本）
         if any(
             (n.get("resource-id") or "") == "cn.damai:id/id_boot_action_agree"
@@ -1194,6 +1470,9 @@ def run(args, mode: str = "rush") -> int:
             return 1
         if pre["pending_order"]:
             r.log("STOP: 提交前检测到待支付订单弹窗——无法归属本次运行，不点击提交")
+            return 1
+        if pre["transient"] and mode == "rush":
+            r.log("STOP: 订单页有瞬时错误，请人工核对页面后重新运行")
             return 1
         if pre["transient"]:
             r.log("s4: 提交前页面处于瞬时错误态，先走恢复再提交")
@@ -1211,6 +1490,10 @@ def run(args, mode: str = "rush") -> int:
 
         # ---- 4) 提交（审计记录，不拦截）：订单是否已处理由用户人工确认，
         # 大麦 App 自身有「已有待支付订单」拦截；记录仅留审计/取证用途 ----
+        sb = order.get("submit_button")
+        if not sb or not sb.get("bounds") or not on_screen(sb["bounds"], r.w, r.h):
+            r.log("STOP: 未定位到当前订单页的提交按钮")
+            return 1
         gate = ROOT / "logs" / "submit_record.json"
         records = json.loads(gate.read_text(encoding="utf-8")) if gate.exists() else []
         prior_unpaid = [
@@ -1230,9 +1513,8 @@ def run(args, mode: str = "rush") -> int:
         })
         gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
         r.log("s4: 点击『立即提交』（提交前核对已全过）——此后不盲重试，到收银台即停")
-        sb = order.get("submit_button")
-        # 常规路径 submit_button 来自订单页 dump；拿不到时用开售态固定位兜底
-        r.tap(sb["bounds"] if sb else [*CONFIRM_SUBMIT_XY, *CONFIRM_SUBMIT_XY], "立即提交")
+        r.mark("submit_dispatch")
+        r.tap(sb["bounds"], "立即提交")
         r.mark("submit_tap")
 
         # ---- 5) 提交后结果验证（上游 verify_order_result 同构：只读

@@ -103,7 +103,7 @@ AI 会提取页面（必要时点进 SKU 面板，只点导航不点确定）→
 |---|---|
 | `keyword` / `date` / `price` / `price_index` | 搜索关键词、场次日期子串、目标票价、票档序号（0 起，面板从上到下） |
 | `session_index` | 场次序号（两级面板：场次→票档） |
-| `target_title` / `target_venue` | 目标演出/场馆（档案用） |
+| `target_title` / `target_venue` | 大麦开售模式核对演出标题，场馆用于档案 |
 | `users` | 观演人姓名列表（**敏感**，订单核对用；必须与 App 内已配置的一致） |
 | `city` | 城市（场次匹配时用） |
 | `serial` | 设备序列号（单台可留 `null`） |

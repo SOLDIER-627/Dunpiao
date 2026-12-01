@@ -31,6 +31,7 @@ VENUE_IDS = (
 SHOW_TIME_IDS = (
     "cn.damai:id/tv_show_time",        # [L] 实测 "2026.12.05 周六 19:00"（上游常量表未见，本机新增）
 )
+SALE_TIME_ID = "cn.damai:id/id_project_count_sell_time"
 
 PRICE_LAYOUT_IDS = (
     "cn.damai:id/project_detail_price_layout",  # [U][L]
