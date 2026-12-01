@@ -3,22 +3,18 @@
 上游依据（逐字移植，不自造）：
 - price_selector.py ``_PRICE_UNAVAILABLE_TAGS`` / ``_PRICE_UNAVAILABLE_PATTERN``：
   票档不可购状态词表与正则
-- orchestrator.py ``_dismiss_fast_blocking_dialogs``：我知道了/下次再说/知道了/Cancel
-  轻量阻塞弹窗的自动点掉（回流监听期间大麦会弹「已售罄…我知道了」）
 - orchestrator.py ``run_with_retry``：外层轮次模型——可重试失败回监听，
   不可重试失败（验证码/待支付归属不了/结果未知）立即停
 - orchestrator.py:2738：票档已售罄 → 停止本轮，回重试循环
 
 回流场景与开售场景的差异：
 - 无 T0、无 clock_sync——用监听循环替代倒计时，触发后走既有三击热路径
-- 触发信号 = 目标票档区域不再含不可购词（文本层，本机实测缺货登记文本在
-  无障碍树内）+ 确定按钮亮橙（像素层，辅助证据，不作为唯一依据）
+- 触发信号 = 连续两个有效快照里，目标票档区域无不可购词且有可用底栏控件。
 - 大麦 SKU 页库存状态不自动刷新：缺货登记态会一直挂屏，监听循环必须
   周期性「BACK→详情页→CTA→重进 SKU」刷新库存（NNBS 回流监测同款要点）
 - 二次回流：本轮提交后售罄 → 回监听继续蹲；结果未知/验证码 → 停机人工
 
-安全边界：本模块只做**只读监听 + 弹窗点掉 + 页面刷新重进**，绝不触碰
-提交边界；触发后由 e2e_run 既有闸门（核对→筛查→提交→只读验证）接管。
+回流模块负责监听页面和刷新重进。确认候选后由调用方选择退出或进入订单流程。
 """
 
 from __future__ import annotations
@@ -41,12 +37,8 @@ PRICE_UNAVAILABLE_PATTERN = re.compile(
     r"(无票|缺货|售罄|不可选|不可售|暂(?:时)?不可售|暂(?:时)?售罄)"
 )
 
-# ---- 上游 orchestrator._dismiss_fast_blocking_dialogs 弹窗词（逐字）----
-DISMISS_TEXTS = ("Cancel", "下次再说", "我知道了", "知道了")
-
 FLOWLAYOUT = "cn.damai:id/project_detail_perform_price_flowlayout"
 PERFORM_FLOWLAYOUT = "cn.damai:id/project_detail_perform_flowlayout"
-SKU_ACTIVITY_KEYS = ("sku", "ncovsku")
 
 # 日期解析（移植上游 date_utils._PATTERNS）
 _DATE_PATTERNS = (
@@ -184,6 +176,14 @@ def sku_tier_bounds(root, price_index: int):
     return None
 
 
+def sku_title(root):
+    return next(
+        ((n.get("text") or "").strip() for n in root.iter("node")
+         if n.get("resource-id") == "cn.damai:id/tv_title"),
+        "",
+    )
+
+
 def tier_is_unavailable(root, tier_bounds) -> bool | None:
     """目标票档区域是否处于不可购态（缺货登记等）。
 
@@ -202,52 +202,6 @@ def tier_is_unavailable(root, tier_bounds) -> bool | None:
             if _node_center_in(_parse_bounds(node.get("bounds") or ""), tier_bounds):
                 return True
     return False
-
-
-def find_dismiss_coords(root):
-    """找轻量阻塞弹窗按钮（我知道了/知道了/下次再说/Cancel）。
-
-    上游 _dismiss_fast_blocking_dialogs 行为：命中即点掉。只点文本精确
-    匹配的可点击节点，fail-closed（找不到返回 (None, None) 不点）。
-    返回 (中心坐标, 弹窗文本)。
-    """
-    for node in root.iter("node"):
-        text = (node.get("text") or "").strip()
-        if text in DISMISS_TEXTS and node.get("clickable") == "true":
-            b = _parse_bounds(node.get("bounds") or "")
-            if b:
-                return _center(b), text
-    return None, None
-
-
-def _reenter_sku(d, log, cta_xy, max_backs=4):
-    """BACK→详情页→CTA→重进 SKU（刷新库存）。成功返回 True。
-
-    只用 activity 快查判定（零 dump），点击用 shell tap（HyperOS 实测
-    无障碍点击不可靠）。
-    """
-    for _ in range(max_backs):
-        act = d.app_current().get("activity", "")
-        if any(k in act.lower() for k in SKU_ACTIVITY_KEYS):
-            break
-        if "projectdetail" in act.lower():
-            break
-        d.shell("input keyevent 4")
-        time.sleep(0.5)
-    else:
-        return False
-    act = d.app_current().get("activity", "")
-    if "projectdetail" not in act.lower():
-        # 已在 SKU 页：先 BACK 回详情页再重进
-        d.shell("input keyevent 4")
-        time.sleep(0.6)
-        act = d.app_current().get("activity", "")
-        if "projectdetail" not in act.lower():
-            return False
-    if cta_xy:
-        d.shell(f"input tap {cta_xy[0]} {cta_xy[1]}")
-        time.sleep(1.0)
-    return any(k in d.app_current().get("activity", "").lower() for k in SKU_ACTIVITY_KEYS)
 
 
 def session_item_bounds(root):
@@ -278,8 +232,12 @@ def select_session(d, root, session_index: int, log=None, sleep=time.sleep, date
                 log(f"reflow: 点选场次 {reason} @{xy}")
             sleep(1.2)
             return True
+    if normalize_date(date) and enumerate_session_cards(root):
+        if log:
+            log(f"reflow: 无法唯一确认目标场次（{reason}）")
+        return False
     items = session_item_bounds(root)
-    if not items or session_index is None or session_index >= len(items):
+    if session_index is None or not 0 <= session_index < len(items) or not items[session_index]:
         if log:
             log(f"reflow: 场次项不足（需要 index={session_index}，实际 {len(items)} 项）")
         return False
@@ -332,87 +290,70 @@ def prepare_tiers(d, log, price_index: int, session_index: int | None = None,
         sleep(poll)
 
 
-def watch(
-    d,
-    log,
-    *,
-    price_index: int,
-    cta_xy=None,
-    session_index: int | None = None,
-    interval: float = 2.0,
-    refresh_every: float = 60.0,
-    deadline_mono: float | None = None,
-    max_ticks: int | None = None,
-    require_texts: tuple = (),
-    clock=time.monotonic,
-    sleep=time.sleep,
-) -> dict:
-    """回流监听循环。返回 dict：
+def watch(read, refresh, log, *, initial_root, title, price_index,
+          interval=2.0, refresh_every=10.0, deadline_mono=None,
+          max_ticks=None, require_texts=(), clock=time.monotonic, sleep=time.sleep):
+    """每轮只读一次面板。两次有效快照确认候选，返回最后一帧给调用方。
 
-    - {"status": "ready", "tick": n, "tier_bounds": [...]}：目标票档可购，
-      页面已在 SKU 且目标档无不可购词——调用方立即接管热路径
-    - {"status": "timeout", "tick": n}：到 deadline/max_ticks 未回流
-
-    每 tick：
-    1. activity 快查：不在 SKU 页 → BACK/CTA 重进
-    2. 周期性强制刷新（refresh_every，SKU 库存不自动刷新）
-    3. dump → 轻弹窗（我知道了）点掉
-    4. 护栏文本校验（require_texts，多场次同价位的防线）
-    5. 目标票档不可购词判定：消失即触发
+    refresh_every 从刷新启动时计时，读页等待最多睡到下一次刷新。
     """
     tick = 0
-    last_refresh = clock()
+    next_refresh = clock() + refresh_every
+    next_heartbeat = clock() + 15.0
+    candidate = None
+    root = initial_root
     if deadline_mono is None:
         deadline_mono = float("inf")
     while clock() < deadline_mono:
+        if max_ticks is not None and tick >= max_ticks:
+            break
         tick += 1
-        if max_ticks is not None and tick > max_ticks:
-            return {"status": "timeout", "tick": tick - 1}
-        # 1) 位置守卫 + 2) 周期刷新（共用重进路径，重进即刷新库存）
-        act = d.app_current().get("activity", "")
-        on_sku = any(k in act.lower() for k in SKU_ACTIVITY_KEYS)
-        stale = (clock() - last_refresh) >= refresh_every
-        if not on_sku or stale:
-            note = "周期刷新库存" if on_sku else "不在 SKU 页，重入"
-            if not _reenter_sku(d, log, cta_xy):
-                log(f"reflow: {note}失败——页面异常，下轮再试")
-                sleep(interval)
-                continue
-            last_refresh = clock()
-            log(f"reflow: {note}完成（tick={tick}）")
-        # 3) 票档层就绪（两级面板：无票档时重选场次）+ 弹窗优先
-        root, tb = prepare_tiers(
-            d, log, price_index, session_index, sleep=sleep,
-        )
         if root is None:
-            sleep(interval)
-            continue
-        xy, dtext = find_dismiss_coords(root)
-        if xy:
-            d.shell(f"input tap {xy[0]} {xy[1]}")
-            log(f"reflow: 点掉阻塞弹窗「{dtext}」（tick={tick}）")
-            sleep(0.5)
-            continue
-        # 4) 护栏文本：多场次同价位时防误触发（重进面板可能落在其他场次）
+            root = read()
+        if sku_title(root) != title:
+            return {"status": "page_changed", "tick": tick}
         merged = " ".join(
             (n.get("text") or "").strip()
             for n in root.iter("node")
             if n.get("visible-to-user") != "false" and (n.get("text") or "").strip()
         )
-        if require_texts and not all(t in merged for t in require_texts):
-            log(f"reflow: 护栏文本缺失（需要 {list(require_texts)}，可能落在其他场次）——重进刷新")
-            if _reenter_sku(d, log, cta_xy):
-                last_refresh = clock()
-            sleep(interval)
+        if any(t in merged for t in ("请完成验证", "安全验证", "验证码", "访问被拒绝", "待支付订单")):
+            return {"status": "blocked", "tick": tick}
+        if not all(t in merged for t in require_texts):
+            return {"status": "text_mismatch", "tick": tick}
+        tb = sku_tier_bounds(root, price_index)
+        has_buy_anchor = any(
+            n.get("resource-id") == "cn.damai:id/btn_buy_view" and n.get("enabled") == "true"
+            for n in root.iter("node")
+        )
+        unavailable = tier_is_unavailable(root, tb) if tb else None
+        if tb and has_buy_anchor and unavailable is False:
+            if candidate == tb:
+                log(f"reflow: 两次快照检测到可购候选（tick={tick}）")
+                return {"status": "ready", "tick": tick, "tier_bounds": tb, "root": root}
+            candidate = tb
+        else:
+            candidate = None
+        state = "缺货登记" if unavailable else "可购候选" if candidate else "状态未知"
+        now = clock()
+        if now >= deadline_mono:
+            break
+        if now >= next_refresh and candidate is None:
+            next_refresh = now + refresh_every
+            root = refresh(root)
+            if root is None or sku_title(root) != title:
+                return {"status": "refresh_failed", "tick": tick}
+            elapsed = clock() - now
+            log(f"reflow: 已刷新重进（tick={tick}，上一帧目标票档={state}，本轮用时={elapsed:.2f}s）")
             continue
-        # 5) 目标票档状态
-        if tb is None:
-            log(f"reflow: 票档容器缺失或序号越界（price_index={price_index}，tick={tick}）")
-            sleep(interval)
-            continue
-        unavailable = tier_is_unavailable(root, tb)
-        if unavailable is False:
-            log(f"reflow: ✅ 目标票档可购信号（tick={tick}）——接管热路径")
-            return {"status": "ready", "tick": tick, "tier_bounds": list(tb)}
-        sleep(interval)
+        if now >= next_heartbeat:
+            log(f"reflow: 监听中 tick={tick} · 目标票档={state}")
+            next_heartbeat = now + 15.0
+        root = None
+        wake = min(deadline_mono, now + 0.15) if candidate else min(
+            deadline_mono, now + interval, next_refresh, next_heartbeat,
+        )
+        remaining = wake - clock()
+        if remaining > 0:
+            sleep(remaining)
     return {"status": "timeout", "tick": tick}

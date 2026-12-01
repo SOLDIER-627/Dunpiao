@@ -559,6 +559,58 @@ class Runner:
             return False
         return True
 
+    def open_reflow_panel(self, root, cfg, session_index, expected_session, *, from_sku):
+        """重新读详情页和票档页，并恢复目标场次。"""
+        if from_sku:
+            pre = recovery.inspect_transient_failure(root, "cn.damai", "")
+            if pre["manual_verification"] or pre["pending_order"] or pre["transient"]:
+                self.log("reflow: 刷新前检测到需要处理的页面提示")
+                return None
+            self.d.shell("input keyevent 4")
+            root, rep = self.wait_until(
+                lambda rt, p: p["state"] in ("detail_page", "login_blocked", "order_confirm_page"),
+                "reflow_detail", timeout=5.0, poll_interval=POLL_FAST,
+            )
+            if root is None:
+                state = (rep or {}).get("state", "未识别")
+                self.log(f"reflow: BACK 后 5 秒内未读到详情页（末帧={state}）")
+                return None
+        else:
+            rep = probe.analyze(root, "cn.damai")
+        issues = rush_detail_issues(rep, cfg, require_title=True)
+        if issues:
+            self.log(f"reflow: {issues[0]}")
+            return None
+        bounds = rep["cta"]["container_bounds"]
+        if rep.get("sale_time_text") or not cta_text_guard(root, bounds)[0] or not on_screen(bounds, self.w, self.h):
+            self.log("reflow: 当前详情页的购票入口不可用")
+            return None
+        self.tap(bounds, "回流刷新票档")
+        root, rep = self.wait_until(
+            lambda rt, p: p["state"].startswith("sku") and reflow.sku_title(rt) == cfg["target_title"],
+            "reflow_panel", timeout=3.0, poll_interval=POLL_FAST,
+        )
+        if root is None:
+            state = (rep or {}).get("state", "未识别")
+            self.log(f"reflow: 重进后未读到目标票档页（末帧={state}）")
+            return None
+        if reservation_panel(root):
+            self.log("reflow: 重进后读到预约面板")
+            return None
+        if reflow.session_item_bounds(root) or reflow.enumerate_session_cards(root):
+            if not reflow.select_session(
+                self.d, root, session_index, self.log, date=expected_session, city=cfg.get("city"),
+            ):
+                return None
+            root, _ = self.wait_until(
+                lambda rt, p: reflow.sku_title(rt) == cfg["target_title"]
+                and reflow.sku_tier_bounds(rt, self.price_index) is not None,
+                "reflow_session", timeout=2.0, poll_interval=POLL_FAST,
+            )
+            if root is None:
+                self.log("reflow: 已点目标场次，票档页未就绪")
+        return root
+
     # ---- Phase 4：shell 批量连点直到确认页（上游 ≤0.9s 循环）----
     # 注：上游原版是 [票价, 确定, 确定] 三连点；本实现改为 [票价, 确定]
     # 两点——尾部确定点击在订单页已打开且触摸就绪时会落在「立即提交」
@@ -830,13 +882,15 @@ def add_rush_args(ap) -> None:
 
 def add_reflow_args(ap) -> None:
     """回流（蹲守）模式参数。"""
+    ap.add_argument("--watch-only", action="store_true",
+                    help="刷新票档并等待可购候选，发现后退出，不点票档或提交")
     ap.add_argument(
         "--reflow-interval", type=float, default=2.0,
         help="监听 tick 间隔秒（默认 2.0，每 tick 一次 dump）",
     )
     ap.add_argument(
-        "--reflow-refresh", type=float, default=60.0,
-        help="周期性重进 SKU 刷新库存的间隔秒（默认 60；SKU 库存不自动刷新）",
+        "--reflow-refresh", type=float, default=10.0,
+        help="相邻两轮刷新从启动到启动的间隔秒数（默认及最小值 10）",
     )
     ap.add_argument(
         "--reflow-max-minutes", type=float, default=120.0,
@@ -844,7 +898,7 @@ def add_reflow_args(ap) -> None:
     )
     ap.add_argument(
         "--reflow-require-text", action="append", default=[],
-        help="护栏文本（可多次）：dump 可见文本必须全部包含，否则视为落在其他场次并重进",
+        help="护栏文本（可多次）：当前页面缺少任何指定文本时停止监听",
     )
 
 
@@ -860,6 +914,20 @@ def _run(args, mode: str) -> int:
     """执行一次完整流程。mode: "rush"（开售抢票）/ "reflow"（回流蹲守）。"""
     args.reflow_watch = (mode == "reflow")
     args.wait_open = getattr(args, "wait_open", None) if mode == "rush" else None
+    watch_only = args.reflow_watch and getattr(args, "watch_only", False)
+    if watch_only and (args.submit or args.clear_record or args.precapture or args.capture_coords):
+        print("STOP: --watch-only 不能与提交、清理记录或采集坐标一起使用")
+        return 2
+    if args.reflow_watch and not all(
+        0 < value < float("inf") for value in (
+            args.reflow_interval, args.reflow_refresh, args.reflow_max_minutes,
+        )
+    ):
+        print("STOP: 回流时长和间隔必须是有限的正数")
+        return 2
+    if args.reflow_watch and args.reflow_refresh < 10.0:
+        print("STOP: --reflow-refresh 最小值为 10 秒")
+        return 2
     check_only = mode == "rush" and getattr(args, "check_only", False)
     if check_only and (args.submit or args.clear_record or args.precapture or args.capture_coords):
         print("STOP: --check-only 不能与提交、清理记录或采集坐标一起使用")
@@ -904,7 +972,16 @@ def _run(args, mode: str) -> int:
         return 1
     platform = "maoyan" if package == MY.PACKAGE else "damai"
     cfg = json.loads(re.sub(r"//[^\n]*", "", (ROOT / "config.local.jsonc").read_text("utf-8")))
-    expected_session = args.expect_session_date or (cfg.get("date") if mode == "rush" else None)
+    expected_session = args.expect_session_date or cfg.get("date")
+    if args.reflow_watch:
+        if platform != "damai" or not cfg.get("target_title") or not reflow.normalize_date(expected_session):
+            print("STOP: 回流需要大麦前台、目标演出名称和目标场次日期")
+            return 2
+        if args.session_index is None:
+            args.session_index = cfg.get("session_index")
+        if args.session_index is not None and (type(args.session_index) is not int or args.session_index < 0):
+            print("STOP: 回流场次序号必须是非负整数")
+            return 2
     requested_sale = args.wait_open or (cfg.get("sell_start_time") if check_only else None)
     schedule = None
     if requested_sale:
@@ -964,7 +1041,28 @@ def _run(args, mode: str) -> int:
             return 1
     cache_ok = False
     immediate_detail = None
-    if platform != "maoyan":
+    initial_reflow = None
+    if args.reflow_watch and not (args.precapture or args.capture_coords):
+        cache = None
+        root, rep = r.snap("s0_check")
+        if rep["state"].startswith("sku") and reflow.sku_title(root) == cfg["target_title"]:
+            if reservation_panel(root) or reflow.sku_tier_bounds(root, r.price_index) is None:
+                r.log("STOP: 当前票档页未展开目标场次或仍处于预约态")
+                return 1
+            if len(reflow.session_item_bounds(root)) > 1 and args.session_index is None:
+                r.log("STOP: 多场次演出需填写已确认的 session_index，供刷新后恢复使用")
+                return 1
+            initial_reflow = root
+            r.log("s0: 从当前票档页进入监听，保留手动选中的场次")
+        elif rep["state"] == "detail_page" and rep["title"] == cfg["target_title"]:
+            if args.session_index is None:
+                r.log("STOP: 从详情页启动回流需先确认并填写 session_index")
+                return 1
+            initial_reflow = r.open_reflow_panel(root, cfg, args.session_index, expected_session, from_sku=False)
+        if initial_reflow is None:
+            r.log("STOP: 无法确认当前画面属于已配置的回流演出")
+            return 1
+    elif platform != "maoyan":
         # 大麦 s0：缓存校验 + probe 状态判定 + BACK 阶梯
         cache = None if args.no_cache else coords_cache.load(ROOT, args.cache_key)
         cache_shape_ok = bool(
@@ -1085,10 +1183,14 @@ def _run(args, mode: str) -> int:
     # ---- 回流票监听模式外层轮次（上游 run_with_retry 轮次模型）----
     # 非回流模式恰好跑一轮；回流模式下本轮提交后售罄（可重试失败）→ 回监听继续蹲；
     # 不可重试失败（验证码/待支付归属不了/结果未知）仍然停机
-    reflow_active = args.reflow_watch
+    reflow_active = args.reflow_watch and not args.capture_coords
+    reflow_deadline = time.monotonic() + args.reflow_max_minutes * 60 if reflow_active else None
     reflow_round = 0
     while True:
         if reflow_round:
+            if time.monotonic() >= reflow_deadline:
+                r.log("STOP: 回流监听已达总时限")
+                return 1
             # 二次回流：从售罄页 BACK 回详情页，Phase1 重新进 SKU（重进即刷新库存）
             for _ in range(4):
                 act = fast_app_current(d).get("activity", "")
@@ -1097,6 +1199,11 @@ def _run(args, mode: str) -> int:
                 d.shell("input keyevent 4")
                 time.sleep(0.5)
             r.log(f"== 回流第 {reflow_round + 1} 轮：重新进入监听 ==")
+            root, _ = r.snap("reflow_retry_detail")
+            initial_reflow = r.open_reflow_panel(root, cfg, args.session_index, expected_session, from_sku=False)
+            if initial_reflow is None:
+                r.log("STOP: 回流重入失败")
+                return 1
         # ---- 猫眼：同一套阶段，只换定位（文本→最近可点击祖先）----
         if platform == "maoyan":
             root_m, _ = r.snap("s1_maoyan")
@@ -1176,7 +1283,11 @@ def _run(args, mode: str) -> int:
         entered_order = False
         entry = None
         fresh_cta = None
-        if cache_ok:
+        watched_panel = None
+        if initial_reflow is not None:
+            entry = "sku_page"
+            watched_panel, initial_reflow = initial_reflow, None
+        elif cache_ok:
             xy = tuple(cache["cta_xy"])
             r.log(f"s1: 缓存 CTA 坐标 {xy} 直点（跳过 dump；入口轮询+订单核对兜底）")
             shell_taps(d, [xy])
@@ -1237,31 +1348,39 @@ def _run(args, mode: str) -> int:
             r.log("s1: 直达订单确认页（未展开 SKU）")
         else:
             r.log("s1: 进入 SKU 页（入口快查询确认）")
-        # ---- 回流监听：目标票档缺货登记在屏 → 监听直到可购信号 ----
-        if reflow_active and entry == "sku_page":
-            # 两级面板（场次→票档）：无票档时按 --session-index 点选场次
-            root, tb = reflow.prepare_tiers(
-                d, r.log, r.price_index, args.session_index,
-            )
-            if tb is None:
-                r.log(f"STOP: 回流监听无法定位目标票档（price_index={r.price_index}）")
+        # ---- 回流监听：复用初始页，命中后复用最新票档快照 ----
+        watched_tier = None
+        if reflow_active:
+            if watched_panel is None:
+                r.log("STOP: 回流未进入已核对的演出票档页")
                 return 1
-            if reflow.tier_is_unavailable(root, tb):
-                r.log(f"reflow: 目标票档当前不可购（缺货登记在屏），进入监听"
-                      f"（interval={args.reflow_interval}s，refresh={args.reflow_refresh}s，"
-                      f"上限 {args.reflow_max_minutes:.0f}min）")
-                res = reflow.watch(
-                    d, r.log, price_index=r.price_index,
-                    cta_xy=fresh_cta or (tuple(cache["cta_xy"]) if cache_ok else None),
-                    session_index=args.session_index,
-                    interval=args.reflow_interval, refresh_every=args.reflow_refresh,
-                    require_texts=tuple(args.reflow_require_text),
-                    deadline_mono=time.monotonic() + args.reflow_max_minutes * 60.0,
-                )
-                if res["status"] != "ready":
-                    r.log(f"STOP: 回流监听超时（{res['tick']} ticks）——未等到回流")
-                    return 1
-                r.mark("reflow_ready")
+            res = reflow.watch(
+                lambda: ET.fromstring(read_hierarchy(d, "回流读取", r.log)),
+                lambda current: r.open_reflow_panel(
+                    current, cfg, args.session_index, expected_session, from_sku=True,
+                ),
+                r.log, initial_root=watched_panel, title=cfg["target_title"],
+                price_index=r.price_index,
+                interval=args.reflow_interval, refresh_every=args.reflow_refresh,
+                require_texts=tuple(args.reflow_require_text),
+                deadline_mono=reflow_deadline,
+            )
+            if res["status"] != "ready":
+                reasons = {
+                    "page_changed": "当前页面或演出已变",
+                    "refresh_failed": "刷新后未能恢复目标票档页",
+                    "blocked": "出现验证、拒绝访问或订单提示",
+                    "text_mismatch": "护栏文本未命中",
+                    "timeout": "监听到时限",
+                }
+                r.log(f"STOP: 回流{reasons[res['status']]}（{res['tick']} 轮）")
+                return 1
+            if watch_only:
+                r.log("RESULT: 发现可购候选，请在手机上核对并操作")
+                return 0
+            watched_panel = res["root"]
+            watched_tier = res["tier_bounds"]
+            r.mark("reflow_ready")
 
         # ---- Phase 3+4：坐标（缓存 > 单 dump）→ shell 批量连点（含自愈重测）----
         if args.capture_coords and entered_order:
@@ -1269,6 +1388,10 @@ def _run(args, mode: str) -> int:
             return 0
         if not entered_order:
             price_xy = buy_xy = None
+            if watched_tier is not None:
+                root = watched_panel
+                rep = probe.analyze(root, "cn.damai")
+                price_xy = center(watched_tier)
             if cache_ok and entry == "sku_page":
                 price_xy, buy_xy = tuple(cache["price_xy"]), tuple(cache["buy_xy"])
                 if args.preselect:
@@ -1320,16 +1443,16 @@ def _run(args, mode: str) -> int:
                       "未连点未进单")
                 return 0
             r.mark("coords_ready")
-            if mode == "rush":
+            if mode == "rush" or reflow_active:
                 path = "当前面板单击"
-                confirmed = r.confirm_rush_sku(root, rep, price_xy, preselect=args.preselect)
+                confirmed = r.confirm_rush_sku(root, rep, price_xy, preselect=mode == "rush" and args.preselect)
             else:
                 path = "shell批量连点"
                 confirmed = r.shell_price_and_buy_until_confirm(
                     None if args.preselect else price_xy, buy_xy
                 )
             r.mark("batch1_done")
-            if not confirmed and mode != "rush" and cache_ok and list(price_xy) == cache["price_xy"]:
+            if not confirmed and mode != "rush" and not reflow_active and cache_ok and list(price_xy) == cache["price_xy"]:
                 # 自愈：入口即连点可能被页面吞掉（实测 ~1/3 概率）——重测坐标；
                 # 坐标没变也再连点一轮：此时距入口 ~1.5s，是 dump 路径屡试
                 # 不爽的时延区；仍失败才走元素回退
@@ -1344,7 +1467,7 @@ def _run(args, mode: str) -> int:
                         confirmed = True
                         path = "shell连点（重测后）"
                     r.mark("batch2_done")
-            if not confirmed and mode != "rush":
+            if not confirmed and mode != "rush" and not reflow_active:
                 r.log("s2: shell 路未确认，元素点击回退")
                 price_ok = True if args.preselect else r.element_click_price()
                 if price_ok and r.element_click_buy():
@@ -1365,12 +1488,13 @@ def _run(args, mode: str) -> int:
             r.mark("order_confirm")
             r.log(f"s2: 到达订单确认页（{path}）")
             # 到单成功 → 刷新缓存（本次实际生效的坐标）
-            coords_cache.save(ROOT, args.cache_key, {
-                "cta_xy": list(fresh_cta or cache["cta_xy"]),
-                "price_xy": list(price_xy), "buy_xy": list(buy_xy),
-                "screen": [r.w, r.h], "price_index": r.price_index,
-            })
-            r.log("s2: 坐标缓存已刷新")
+            if not reflow_active:
+                coords_cache.save(ROOT, args.cache_key, {
+                    "cta_xy": list(fresh_cta or cache["cta_xy"]),
+                    "price_xy": list(price_xy), "buy_xy": list(buy_xy),
+                    "screen": [r.w, r.h], "price_index": r.price_index,
+                })
+                r.log("s2: 坐标缓存已刷新")
 
         # ---- Phase 5：观演人 checkbox 补选（上游 _finish_confirm）→ 全字段核对 ----
         root, rep = r.snap("s2_after")
