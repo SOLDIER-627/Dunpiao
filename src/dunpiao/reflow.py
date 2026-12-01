@@ -291,7 +291,7 @@ def prepare_tiers(d, log, price_index: int, session_index: int | None = None,
 
 
 def watch(read, refresh, log, *, initial_root, title, price_index,
-          interval=2.0, refresh_every=10.0, deadline_mono=None,
+          interval=2.0, refresh_every=6.0, deadline_mono=None,
           max_ticks=None, require_texts=(), clock=time.monotonic, sleep=time.sleep):
     """每轮只读一次面板。两次有效快照确认候选，返回最后一帧给调用方。
 

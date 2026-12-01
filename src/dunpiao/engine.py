@@ -889,8 +889,8 @@ def add_reflow_args(ap) -> None:
         help="监听 tick 间隔秒（默认 2.0，每 tick 一次 dump）",
     )
     ap.add_argument(
-        "--reflow-refresh", type=float, default=10.0,
-        help="相邻两轮刷新从启动到启动的间隔秒数（默认及最小值 10）",
+        "--reflow-refresh", type=float, default=6.0,
+        help="相邻两轮刷新从启动到启动的间隔秒数（默认 6，最小 4）",
     )
     ap.add_argument(
         "--reflow-max-minutes", type=float, default=120.0,
@@ -925,8 +925,9 @@ def _run(args, mode: str) -> int:
     ):
         print("STOP: 回流时长和间隔必须是有限的正数")
         return 2
-    if args.reflow_watch and args.reflow_refresh < 10.0:
-        print("STOP: --reflow-refresh 最小值为 10 秒")
+    if args.reflow_watch and args.reflow_refresh < 4.0:
+        print("STOP: --reflow-refresh 最小值为 4 秒（物理下限 ~2.5s/轮留余量；"
+              "用户已知情选择接受风控风险）")
         return 2
     check_only = mode == "rush" and getattr(args, "check_only", False)
     if check_only and (args.submit or args.clear_record or args.precapture or args.capture_coords):
