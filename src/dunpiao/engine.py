@@ -52,6 +52,7 @@ from src.dunpiao.selectors import CTA_CONTAINER_ID  # noqa: E402
 
 POLL_PAGE = 0.2   # 页面态轮询间隔（上游 wait_for_page_state 默认）
 POLL_FAST = 0.05  # 就绪检查轮询间隔（上游 poll_until 默认）
+SALE_DETAIL_WINDOW = 0.8  # 临近开售时同一帧既检测翻转也校验当前购票入口
 SALE_TZ = ZoneInfo("Asia/Shanghai")
 SALE_TIME_LABEL = re.compile(r"(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2}):(\d{2})\s*(?:开抢|开售)")
 
@@ -354,39 +355,39 @@ class Runner:
         with open(self.out / "run.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
-    def snap(self, tag: str, pixel: bool = False, *, active_detail: bool = False):
-        """一次 dump + 本地解析；像素验证只在 prewarm 决策点做。"""
-        started = time.monotonic()
-        requested_active = active_detail
-        if active_detail:
-            try:
-                xml = read_hierarchy(self.d, tag, self.log, root_in_active=True)
-                root = ET.fromstring(xml)
-            except RemoteDisconnected:
-                raise
-            except Exception as exc:
-                self.log(f"{tag}: 活动窗口读取失败（{type(exc).__name__}），回退完整读取")
-                active_detail = False
-            else:
-                rep = probe.analyze(root, "cn.damai")
-                active_detail = (
-                    rep["state"] == "detail_page"
-                    and bool(rep["cta"].get("container_bounds"))
-                    and any(n.get("package") == "cn.damai" for n in root)
-                )
-        if not active_detail:
-            xml = read_hierarchy(self.d, tag, self.log)
+    def read_sale_snapshot(self):
+        """读取当前详情帧，活动窗口读不到关键控件时回退完整窗口。"""
+        try:
+            xml = read_hierarchy(self.d, "s1_detail", self.log, root_in_active=True)
             root = ET.fromstring(xml)
+        except RemoteDisconnected:
+            raise
+        except Exception as exc:
+            self.log(f"s1_detail: 活动窗口读取失败（{type(exc).__name__}），回退完整读取")
+        else:
             rep = probe.analyze(root, "cn.damai")
+            if (
+                rep["state"] == "detail_page"
+                and rep["cta"].get("container_bounds")
+                and any(n.get("package") == "cn.damai" for n in root)
+            ):
+                return xml, root, rep, "活动窗口"
+        xml = read_hierarchy(self.d, "s1_detail", self.log)
+        root = ET.fromstring(xml)
+        return xml, root, probe.analyze(root, "cn.damai"), "完整读取回退"
+
+    def snap(self, tag: str, pixel: bool = False):
+        """读取页面并保存取样证据。"""
+        started = time.monotonic()
+        xml = read_hierarchy(self.d, tag, self.log)
         dumped = time.monotonic()
+        root = ET.fromstring(xml)
+        rep = probe.analyze(root, "cn.damai")
         (self.out / f"{tag}.xml").write_text(xml, encoding="utf-8")
         if rep["state"] == "unknown_or_other":
             rep = probe.analyze(root, "cn.damai", fast_app_current(self.d).get("activity", ""))
         elapsed = time.monotonic() - started
-        if requested_active:
-            method = "活动窗口" if active_detail else "完整读取回退"
-            self.log(f"{tag}: {method} {elapsed * 1000:.0f}ms")
-        elif elapsed >= 1:
+        if elapsed >= 1:
             self.log(f"{tag}: 页面取样耗时 {elapsed:.3f}s（读取层级 {dumped - started:.3f}s）")
         cta = rep["cta"]
         if pixel and cta.get("container_present") and cta.get("container_bounds"):
@@ -424,10 +425,11 @@ class Runner:
             i += 1
         return None, last[1]
 
-    def tap(self, bounds, label: str) -> None:
+    def tap(self, bounds, label: str, *, target_mono=None) -> None:
         x, y = center(bounds)
         sent = time.monotonic()
-        self.log(f"点击 {label} ({x},{y})")
+        relative = "" if target_mono is None else f"（相对校准时刻 {(sent - target_mono) * 1000:+.0f}ms）"
+        self.log(f"点击 {label} ({x},{y}){relative}")
         shell_taps(self.d, [(x, y)])
         # 复盘埋点（2026-12-01 赣州）：命令发出（上一行时间戳）与返回分开计时
         self.log(f"点击返回 {label}（+{(time.monotonic() - sent) * 1000:.0f}ms）")
@@ -471,39 +473,108 @@ class Runner:
         self.log(f"入口探测超时：{len(q_ms)} 次查询共 {sum(q_ms):.0f}ms")
         return None
 
+    def wait_rush_entry(self, timeout=3.0):
+        """用同一份窗口快照确认转页，并交给票档或订单步骤。"""
+        start = time.monotonic()
+        deadline = start + timeout
+        active = True
+        attempts = 0
+        last_sku = None
+        while time.monotonic() < deadline:
+            started = time.monotonic()
+            attempts += 1
+            try:
+                options = {"root_in_active": True} if active else {}
+                xml = read_hierarchy(self.d, "s1_entry", self.log, **options)
+                root = ET.fromstring(xml)
+            except RemoteDisconnected:
+                raise
+            except Exception as exc:
+                if not active:
+                    raise
+                active = False
+                self.log(f"s1: 活动窗口读取失败（{type(exc).__name__}），回退完整读取")
+                continue
+            if any(n.get("package") == "cn.damai" for n in root):
+                rep = probe.analyze(root, "cn.damai")
+                state = rep["state"]
+                if state == "order_confirm_page":
+                    (self.out / "s2_after.xml").write_text(xml, encoding="utf-8")
+                    self.log(f"入口读页：{attempts} 帧确认直达订单页（{(time.monotonic()-start)*1000:.0f}ms）")
+                    return state, (root, rep)
+                if state == "login_blocked":
+                    self.log("STOP: 购票入口出现登录提示")
+                    return None, None
+                session_items = reflow.session_item_bounds(root)
+                if state.startswith("sku") or session_items:
+                    last_sku = xml, root, rep
+                    price_xy, buy_xy = self.sku_coords(root, self.target_price)
+                    if (price_xy and buy_xy) or reservation_panel(root) or (
+                        session_items and not rep.get("sku", {}).get("tier_count")
+                    ):
+                        break
+                else:
+                    last_sku = None
+            else:
+                last_sku = None
+            nap = min(deadline, started + POLL_FAST) - time.monotonic()
+            if nap > 0:
+                time.sleep(nap)
+        if last_sku is None:
+            self.log(f"入口读页超时：{attempts} 帧未读到票档或订单页")
+            return None, None
+        xml, root, rep = last_sku
+        (self.out / "s2_sku.xml").write_text(xml, encoding="utf-8")
+        self.log(f"入口读页：{attempts} 帧读到票档面板（{(time.monotonic()-start)*1000:.0f}ms）")
+        return "sku_page", (root, rep)
+
     def wait_sale_detail(self, target_mono, *, saw_countdown):
-        """观察已核对的倒计时是否消失，再取详情帧给调用方确认。"""
+        """前段快查倒计时，最后一个短窗口用详情帧同时判定及核对。"""
         deadline = max(target_mono, time.monotonic()) + 3.0
+        detail_start = target_mono - SALE_DETAIL_WINDOW
         polls = 0
+        frames = 0
         seen_in_window = False
         last = None
+        latest_xml = None
         probe_enabled = saw_countdown
         while time.monotonic() < deadline:
-            now = time.monotonic()
-            pending = False
-            if probe_enabled and (now < target_mono or seen_in_window or last is not None):
-                try:
-                    polls += 1
-                    # u2 的 Exists 转为布尔值时才查询设备。历史状态只保存本轮结果。
-                    pending = bool(self.d(resourceId=S.SALE_TIME_ID).exists)
-                    seen_in_window = seen_in_window or pending
-                except Exception as exc:
-                    self.log(f"s1: 开售信号快查异常（{type(exc).__name__}），回退详情核对")
-                    probe_enabled = False
-            if now < target_mono and (pending or not seen_in_window or not probe_enabled):
-                time.sleep(min(0.05, max(0, target_mono - time.monotonic())))
-                continue
-            if pending:
-                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-                continue
             started = time.monotonic()
-            root, last = self.snap("s1_detail", active_detail=True)
-            if last["state"] != "detail_page" or not last.get("sale_time_text"):
-                done = time.monotonic()
-                self.log(f"s1: 取得入口核对帧（快查 {polls} 次，读页 {(done - started) * 1000:.0f}ms，"
+            if started < detail_start:
+                pending = True
+                try:
+                    if probe_enabled:
+                        polls += 1
+                        pending = bool(self.d(resourceId=S.SALE_TIME_ID).exists)
+                        seen_in_window = seen_in_window or pending
+                except Exception as exc:
+                    self.log(f"s1: 开售信号快查异常（{type(exc).__name__}），改用窗口读页")
+                    probe_enabled = False
+                if pending or not seen_in_window:
+                    remaining = min(detail_start, started + POLL_FAST) - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    continue
+            started = time.monotonic()
+            latest_xml, root, last, method = self.read_sale_snapshot()
+            frames += 1
+            done = time.monotonic()
+            countdown = bool(last.get("sale_time_text"))
+            if last["state"] != "detail_page" or (
+                not countdown and (seen_in_window or done >= target_mono)
+            ):
+                (self.out / "s1_detail.xml").write_text(latest_xml, encoding="utf-8")
+                self.log(f"s1: 取得入口核对帧（快查 {polls} 次，详情帧 {frames} 次，"
+                         f"{method} {(done - started) * 1000:.0f}ms，"
                          f"相对计划时刻 {(done - target_mono) * 1000:+.0f}ms）")
                 return root, last
-            time.sleep(min(POLL_PAGE, max(0, deadline - time.monotonic())))
+            seen_in_window = seen_in_window or countdown
+            wake = min(deadline, started + POLL_FAST) if countdown else min(deadline, target_mono)
+            remaining = wake - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+        if latest_xml is not None:
+            (self.out / "s1_detail.xml").write_text(latest_xml, encoding="utf-8")
         return None, last
 
     # ---- Phase 3：SKU 单 dump 取票价+确定按钮双坐标（上游 price_selector 同款）----
@@ -1235,7 +1306,8 @@ def _run(args, mode: str) -> int:
             target, anchor_wall, anchor_mono, obs,
         )
         r.log(f"clock: trust={dl.trust_level}({dl.trust_reason}) "
-              f"source={obs.source}/{obs.detail} 开售={target:%Y-%m-%d %H:%M:%S%z}")
+              f"source={obs.source}/{obs.detail} offset={obs.effective_offset_seconds * 1000:+.0f}ms "
+              f"开售={target:%Y-%m-%d %H:%M:%S%z}")
         if dl.degrade_to_cta and not args.ignore_clock_trust:
             r.log("STOP: 时钟信任 severe（未同步/偏移过大）——默认拒绝；"
                   "确信无误可用 --ignore-clock-trust")
@@ -1356,6 +1428,7 @@ def _run(args, mode: str) -> int:
         # ---- Phase 1+2：重新检查详情页并等待目标面板 ----
         entered_order = False
         entry = None
+        entry_snapshot = None
         fresh_cta = None
         watched_panel = None
         if initial_reflow is not None:
@@ -1402,10 +1475,13 @@ def _run(args, mode: str) -> int:
                 return 1
             if note and note != "no_text":
                 r.log(f"s1: CTA 文案护栏通过（{note}）")
-            r.tap(cta_b, "详情页购票 CTA")
+            r.tap(cta_b, "详情页购票 CTA", target_mono=sale_target_mono)
             r.mark("cta_tap")
             fresh_cta = center(cta_b)
-            entry = r.wait_for_purchase_entry(3.0 if mode == "rush" else 0.45)
+            if mode == "rush" and not args.capture_coords:
+                entry, entry_snapshot = r.wait_rush_entry()
+            else:
+                entry = r.wait_for_purchase_entry(3.0 if mode == "rush" else 0.45)
             if entry is None and mode != "rush":
                 # 上游 _open_purchase_panel 回退：shell 双击再等一次
                 r.log("s1: 入口等待超时，回退 CTA 双击重试")
@@ -1421,7 +1497,7 @@ def _run(args, mode: str) -> int:
             entered_order = True
             r.log("s1: 直达订单确认页（未展开 SKU）")
         else:
-            r.log("s1: 进入 SKU 页（入口快查询确认）")
+            r.log("s1: 进入 SKU 页")
         # ---- 回流监听：复用初始页，命中后复用最新票档快照 ----
         watched_tier = None
         if reflow_active:
@@ -1480,7 +1556,7 @@ def _run(args, mode: str) -> int:
                     time.sleep(0.4 - elapsed)
                 r.mark("settle_done")
             if price_xy is None:
-                root, rep = r.snap("s2_sku")
+                root, rep = entry_snapshot or r.snap("s2_sku")
                 if mode == "rush" and reservation_panel(root) and not args.capture_coords:
                     r.log("STOP: 票档面板仍处于预约态")
                     return 1
@@ -1571,7 +1647,7 @@ def _run(args, mode: str) -> int:
                 r.log("s2: 坐标缓存已刷新")
 
         # ---- Phase 5：观演人 checkbox 补选（上游 _finish_confirm）→ 全字段核对 ----
-        root, rep = r.snap("s2_after")
+        root, rep = (entry_snapshot if entered_order else None) or r.snap("s2_after")
         r.mark("order_first_snapshot")
         users_cfg = [u.strip() for u in (cfg.get("users") or []) if isinstance(u, str) and u.strip()]
         if mode == "rush":
