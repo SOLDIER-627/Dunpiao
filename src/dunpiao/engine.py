@@ -53,6 +53,11 @@ from src.dunpiao.selectors import CTA_CONTAINER_ID  # noqa: E402
 POLL_PAGE = 0.2   # 页面态轮询间隔（上游 wait_for_page_state 默认）
 POLL_FAST = 0.05  # 就绪检查轮询间隔（上游 poll_until 默认）
 SALE_DETAIL_WINDOW = 0.8  # 临近开售时同一帧既检测翻转也校验当前购票入口
+RUSH_EXPERIMENTS = ("transition", "order-depth", "sale-prewarm", "result-observation")
+TRANSITION_READ_TIMEOUT = 0.75
+ORDER_PREVIEW_DEPTH = 16
+ORDER_PREVIEW_BUDGET = 0.35
+SALE_PREVIEW_DEPTH = 22
 SALE_TZ = ZoneInfo("Asia/Shanghai")
 SALE_TIME_LABEL = re.compile(r"(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2}):(\d{2})\s*(?:开抢|开售)")
 
@@ -197,7 +202,7 @@ def prewarm_probe(d) -> dict:
     return info
 
 
-def fast_app_current(d) -> dict:
+def fast_app_current(d, *, allow_slow_fallback=True) -> dict:
     """前台 activity 快查（~90ms）。
 
     uiautomator2 的 app_current() 走 `dumpsys window windows`，本机 HyperOS 实测
@@ -211,10 +216,12 @@ def fast_app_current(d) -> dict:
             return {"package": m.group("pkg"), "activity": m.group("act")}
     except Exception:
         pass
-    try:
-        return d.app_current()
-    except Exception:
-        return {"package": None, "activity": ""}
+    if allow_slow_fallback:
+        try:
+            return d.app_current()
+        except Exception:
+            pass
+    return {"package": None, "activity": ""}
 
 
 def cfg_serial_hint() -> str:
@@ -321,8 +328,9 @@ def confirm_page_ready_u2(d) -> bool:
 
 
 class Runner:
-    def __init__(self, d, out: Path, expected_total: str, target_price=None):
+    def __init__(self, d, out: Path, expected_total: str, target_price=None, *, experiments=()):
         self.d = d
+        self.experiments = frozenset(experiments)
         self.out = out
         self.expected = Decimal(expected_total)
         self.target_price = target_price
@@ -412,8 +420,10 @@ class Runner:
         return False
 
     def wait_until(self, pred, tag: str, timeout: float, poll_interval: float,
-                   pixel: bool = False):
+                   pixel: bool = False, *, order_transition=False):
         """上游 wait_for_page_state 模式：deadline 轮询，先查后睡，无固定 sleep。"""
+        if order_transition and "transition" in self.experiments:
+            return self.wait_order_fields(pred, tag, timeout, poll_interval)
         deadline = time.monotonic() + timeout
         last = (None, None)
         i = 0
@@ -473,24 +483,94 @@ class Runner:
         self.log(f"入口探测超时：{len(q_ms)} 次查询共 {sum(q_ms):.0f}ms")
         return None
 
+    def read_transition_frame(self, deadline, *, active, depth=None):
+        """单次读取。空树交给阶段轮询处理，避免 dump_hierarchy 内部固定等待。"""
+        remaining = deadline - time.monotonic()
+        if remaining < POLL_FAST:
+            return None
+        depth = self.d.settings["max_depth"] if depth is None else depth
+        options = (False, depth, True) if active else (False, depth)
+        xml = self.d.jsonrpc.dumpWindowHierarchy(
+            *options, http_timeout=min(remaining, TRANSITION_READ_TIMEOUT),
+        )
+        if not xml or not xml.strip():
+            return None
+        root = ET.fromstring(xml)
+        return (xml, root) if len(root) else None
+
+    def wait_order_fields(self, pred, tag, timeout, poll_interval):
+        start = time.monotonic()
+        deadline = start + timeout
+        last_xml = None
+        last_rep = None
+        attempts = empty = 0
+        result = None
+        while time.monotonic() < deadline:
+            began = time.monotonic()
+            attempts += 1
+            try:
+                frame = self.read_transition_frame(deadline, active=False)
+            except RemoteDisconnected:
+                raise
+            except Exception as exc:
+                self.log(f"实验 {tag}：完整帧读取失败（{type(exc).__name__}）")
+                break
+            if frame is None:
+                empty += 1
+            else:
+                last_xml, root = frame
+                last_rep = probe.analyze(root, "cn.damai")
+                if pred(root, last_rep):
+                    result = root, last_rep
+                    break
+            delay = min(deadline, began + poll_interval) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+        if last_xml is not None:
+            (self.out / f"{tag}_{attempts - 1}.xml").write_text(last_xml, encoding="utf-8")
+        self.log(f"实验 {tag}：{attempts} 次读取，{empty} 个空帧，"
+                 f"{(time.monotonic() - start) * 1000:.0f}ms")
+        return result if result is not None else (None, last_rep)
+
     def wait_rush_entry(self, timeout=3.0, *, order_only=False, preselect=False):
         """用同一份窗口快照确认转页，并交给票档或订单步骤。"""
         start = time.monotonic()
         deadline = start + timeout
         label = "订单入口" if order_only else "入口读页"
         active = True
+        preview = order_only and "order-depth" in self.experiments
+        preview_deadline = min(deadline, start + ORDER_PREVIEW_BUDGET)
+        single_read = "transition" in self.experiments
         attempts = 0
+        readings = []
+        checked_activity = False
         last_sku = None
         while time.monotonic() < deadline:
             started = time.monotonic()
             attempts += 1
+            if preview and preview_deadline - started < POLL_FAST:
+                preview = False
             try:
-                options = {"root_in_active": True} if active else {}
-                xml = read_hierarchy(self.d, label, self.log, **options)
-                root = ET.fromstring(xml)
+                if preview or single_read:
+                    frame = self.read_transition_frame(
+                        preview_deadline if preview else deadline,
+                        active=active, depth=ORDER_PREVIEW_DEPTH if preview else None,
+                    )
+                    read_ms = (time.monotonic() - started) * 1000
+                    window = "浅" if preview else "活动" if active else "完整"
+                    readings.append(f"{window}{read_ms:.0f}{'空' if frame is None else ''}")
+                    xml, root = frame if frame is not None else ("", ())
+                else:
+                    options = {"root_in_active": True} if active else {}
+                    xml = read_hierarchy(self.d, label, self.log, **options)
+                    root = ET.fromstring(xml)
             except RemoteDisconnected:
                 raise
             except Exception as exc:
+                if preview:
+                    preview = False
+                    readings.append(f"浅读失败({type(exc).__name__})")
+                    continue
                 if not active:
                     raise
                 active = False
@@ -500,12 +580,20 @@ class Runner:
             if any(n.get("package") == "cn.damai" for n in root):
                 rep = probe.analyze(root, "cn.damai")
                 state = rep["state"]
-                if order_only and not active and state == "unknown_or_other":
-                    foreground = fast_app_current(self.d)
+                if order_only and not active and state == "unknown_or_other" and (
+                    not single_read or not checked_activity
+                ):
+                    checked_activity = True
+                    foreground = fast_app_current(self.d, allow_slow_fallback=not single_read)
                     if foreground.get("package") == "cn.damai":
                         rep = probe.analyze(root, "cn.damai", foreground.get("activity"))
                         state = rep["state"]
+                if preview and state in ("order_confirm_page", "login_blocked"):
+                    preview = False
+                    continue
                 if state == "order_confirm_page":
+                    if readings:
+                        self.log(f"实验 {label}读帧（ms）：{' '.join(readings)}")
                     (self.out / "s2_after.xml").write_text(xml, encoding="utf-8")
                     elapsed_ms = (time.monotonic() - start) * 1000
                     self.log(f"{label}：{attempts} 帧读到订单页（{elapsed_ms:.0f}ms，复用首帧）")
@@ -529,9 +617,12 @@ class Runner:
                 last_sku = None
             if order_only and active and state == "unknown_or_other" and time.monotonic() - start >= 0.35:
                 active = False
+                preview = False
             nap = min(deadline, started + POLL_FAST) - time.monotonic()
             if nap > 0:
                 time.sleep(nap)
+        if readings:
+            self.log(f"实验 {label}读帧（ms）：{' '.join(readings)}")
         if last_sku is None:
             expected_page = "订单页" if order_only else "票档或订单页"
             self.log(f"{label}超时：{attempts} 帧未读到{expected_page}")
@@ -541,7 +632,28 @@ class Runner:
         self.log(f"入口读页：{attempts} 帧读到票档面板（{(time.monotonic()-start)*1000:.0f}ms）")
         return "sku_page", (root, rep)
 
-    def wait_sale_detail(self, target_mono, *, saw_countdown):
+    def read_prewarmed_sale(self, deadline, anchor, cfg):
+        """锚点来自近期已核对页面，点击仍由当前帧明确的购票信号决定。"""
+        frame = self.read_transition_frame(deadline, active=True, depth=SALE_PREVIEW_DEPTH)
+        if frame is None:
+            return None
+        xml, root = frame
+        rep = probe.analyze(root, "cn.damai")
+        if rep.get("sale_time_text") or rush_detail_issues(rep, cfg, require_title=True):
+            return None
+        bounds = rep["cta"]["container_bounds"]
+        if bounds != anchor or not on_screen(bounds, self.w, self.h):
+            return None
+        allowed, note = cta_text_guard(root, bounds)
+        positive = any(
+            re.fullmatch(S.CTA_READY_PATTERN, item.removeprefix("safe_text:"))
+            for item in note.split(",") if item.startswith("safe_text:")
+        )
+        if not allowed or not positive:
+            return None
+        return xml, root, rep
+
+    def wait_sale_detail(self, target_mono, *, saw_countdown, cfg=None):
         """前段快查倒计时，最后一个短窗口用详情帧同时判定及核对。"""
         deadline = max(target_mono, time.monotonic()) + 3.0
         detail_start = target_mono - SALE_DETAIL_WINDOW
@@ -551,6 +663,8 @@ class Runner:
         last = None
         latest_xml = None
         probe_enabled = saw_countdown
+        prewarm_enabled = bool(cfg and saw_countdown and "sale-prewarm" in self.experiments)
+        anchor = None
         while time.monotonic() < deadline:
             started = time.monotonic()
             if started < detail_start:
@@ -568,6 +682,32 @@ class Runner:
                     if remaining > 0:
                         time.sleep(remaining)
                     continue
+            if anchor is not None:
+                bounds, expires = anchor
+                if started < expires:
+                    try:
+                        polls += 1
+                        pending = bool(self.d(resourceId=S.SALE_TIME_ID).exists)
+                        if pending:
+                            nap = min(deadline, expires, started + POLL_FAST) - time.monotonic()
+                            if nap > 0:
+                                time.sleep(nap)
+                            continue
+                        preview = self.read_prewarmed_sale(expires, bounds, cfg)
+                    except RemoteDisconnected:
+                        raise
+                    except Exception as exc:
+                        preview = None
+                        self.log(f"实验 T0：快速核对失败（{type(exc).__name__}）")
+                    if preview is not None:
+                        xml, root, rep = preview
+                        (self.out / "s1_detail.xml").write_text(xml, encoding="utf-8")
+                        self.log(f"实验 T0：复用预热锚点，当前帧确认购票"
+                                 f"（相对计划时刻 {(time.monotonic() - target_mono) * 1000:+.0f}ms）")
+                        return root, rep
+                self.log("实验 T0：锚点过期或当前信号不足，使用完整核对")
+                anchor = None
+                prewarm_enabled = False
             started = time.monotonic()
             latest_xml, root, last, method = self.read_sale_snapshot()
             frames += 1
@@ -581,6 +721,14 @@ class Runner:
                          f"{method} {(done - started) * 1000:.0f}ms，"
                          f"相对计划时刻 {(done - target_mono) * 1000:+.0f}ms）")
                 return root, last
+            if prewarm_enabled and countdown and not rush_detail_issues(last, cfg, require_title=True):
+                bounds = last["cta"]["container_bounds"]
+                _, note = cta_text_guard(root, bounds)
+                if note != "no_text" and on_screen(bounds, self.w, self.h):
+                    anchor = (bounds, min(deadline, done + 1.0))
+                else:
+                    prewarm_enabled = False
+                    self.log("实验 T0：当前购票区无文案，使用完整核对")
             seen_in_window = seen_in_window or countdown
             wake = min(deadline, started + POLL_FAST) if countdown else min(deadline, target_mono)
             remaining = wake - time.monotonic()
@@ -821,6 +969,7 @@ class Runner:
         if not ready(root, rep):
             root, rep = self.wait_until(
                 ready_or_congested, "s3_load", timeout=3.0, poll_interval=POLL_FAST,
+                order_transition=True,
             )
             if root is None:
                 self.log("STOP: 订单字段或目标观演人未就绪")
@@ -869,7 +1018,7 @@ class Runner:
         self.mark("attendee_tap")
         root, rep = self.wait_until(
             lambda rt, report: ready(rt, report) and checked_only(attendee_boxes(rt)),
-            "s3_attendee", timeout=2.0, poll_interval=POLL_FAST,
+            "s3_attendee", timeout=2.0, poll_interval=POLL_FAST, order_transition=True,
         )
         if root is None:
             self.log("STOP: 未确认目标观演人已勾选")
@@ -977,6 +1126,28 @@ def order_congestion(root):
     return tip and button
 
 
+def visible_order_labels(root):
+    """提取可见的文字与无障碍描述，隐藏子树整体跳过。"""
+    if root.get("visible-to-user") == "false":
+        return
+    for attr in ("text", "content-desc"):
+        if (value := (root.get(attr) or "").strip()):
+            yield value
+    for child in root:
+        yield from visible_order_labels(child)
+
+
+def has_order_payment_signal(labels, activity, payment_activities):
+    if "立即提交" in labels or "确认购买" in labels:
+        return False
+    payment_action = any(marker in labels for marker in ("立即支付", "确认支付", "去支付"))
+    cashier_ui = "支付剩余时间" in labels or "收银台" in labels
+    known_activity = any(marker in activity for marker in payment_activities)
+    return (payment_action and (cashier_ui or known_activity)) or (
+        cashier_ui and known_activity
+    )
+
+
 def add_common_args(ap) -> None:
     """两模式共用参数。"""
     ap.add_argument("--serial", default=None, help="设备序列号（单台可省略）")
@@ -1022,6 +1193,11 @@ def add_common_args(ap) -> None:
 
 def add_rush_args(ap) -> None:
     """抢票（开售）模式参数。"""
+    ap.add_argument("--config", type=Path, help="指定本地演出配置文件")
+    ap.add_argument(
+        "--perf-experiment", action="append", default=[], choices=(*RUSH_EXPERIMENTS, "all"),
+        help="大麦性能试验，可重复选用。默认使用现有流程",
+    )
     ap.add_argument(
         "--check-only", action="store_true",
         help="只读核对大麦当前演出和开售时间后退出，不倒计时或点击",
@@ -1122,6 +1298,16 @@ def _run(args, mode: str) -> int:
         print(f"已把 {args.show_tag} 的 {n} 条提交记录标记为 cancelled_by_user（仅审计标记，不影响提交）")
         return 0
 
+    config_path = getattr(args, "config", None) or ROOT / "config.local.jsonc"
+    try:
+        cfg = json.loads(re.sub(r"//[^\n]*", "", config_path.read_text("utf-8")))
+    except (OSError, ValueError) as exc:
+        print(f"STOP: 无法读取配置文件 {config_path}（{type(exc).__name__}）")
+        return 2
+    if not isinstance(cfg, dict):
+        print("STOP: 演出配置必须是 JSON 对象")
+        return 2
+
     import uiautomator2 as u2
     # 单实例锁（上游 runtime_lock.DeviceInstanceLock）：同一设备只允许一个运行器，
     # 非阻塞——拿不到立即停，避免两个进程互抢 UI（BACK/dump 错乱）
@@ -1137,7 +1323,6 @@ def _run(args, mode: str) -> int:
         print("STOP: 当前前台应用不是大麦或猫眼")
         return 1
     platform = "maoyan" if package == MY.PACKAGE else "damai"
-    cfg = json.loads(re.sub(r"//[^\n]*", "", (ROOT / "config.local.jsonc").read_text("utf-8")))
     expected_session = args.expect_session_date or cfg.get("date")
     if args.reflow_watch:
         if platform != "damai" or not cfg.get("target_title") or not reflow.normalize_date(expected_session):
@@ -1178,7 +1363,14 @@ def _run(args, mode: str) -> int:
     # 上游 orchestrator.py:922 —— 关闭 u2 内部等待，避免隐式阻塞
     d.settings["wait_timeout"] = 0
     d.settings["operation_delay"] = (0, 0)
-    r = Runner(d, out, args.expected_total, target_price=cfg.get("price"))
+    experiments = getattr(args, "perf_experiment", ()) if mode == "rush" and platform == "damai" else ()
+    if args.capture_coords or args.precapture:
+        experiments = ()
+    if "all" in experiments:
+        experiments = RUSH_EXPERIMENTS
+    r = Runner(d, out, args.expected_total, target_price=cfg.get("price"), experiments=experiments)
+    if r.experiments:
+        r.log(f"性能实验：{', '.join(sorted(r.experiments))}")
     atexit.register(lambda: print(r.timing_summary()) if r.marks else None)
     if not isinstance(cfg.get("price_index"), int) or isinstance(cfg.get("price_index"), bool):
         r.log("STOP: config.local.jsonc 缺少已确认的 price_index（用向导 capture 后 apply 写入）")
@@ -1480,7 +1672,9 @@ def _run(args, mode: str) -> int:
                 r.log("s1: 缓存坐标未进页，回退 dump 路径")
         if entry is None:
             if mode == "rush" and sale_target_mono is not None and not args.capture_coords:
-                root, rep = r.wait_sale_detail(sale_target_mono, saw_countdown=saw_sale_countdown)
+                root, rep = r.wait_sale_detail(
+                    sale_target_mono, saw_countdown=saw_sale_countdown, cfg=cfg,
+                )
             else:
                 root, rep = immediate_detail or r.snap("s1_detail")
             if mode == "rush":
@@ -1857,26 +2051,39 @@ def _run(args, mode: str) -> int:
         payment_activities = ("payactivity", "cashier", "alipayclient", "paymentactivity")
         sold_out_markers = ("已售罄", "库存不足", "暂时无票")
         captcha_markers = ("滑块", "人机验证", "安全验证", "验证码")
+        result_observation = "result-observation" in r.experiments
+        observed_navigation = False
         last_dump = 0.0
+        root5 = None
         while time.monotonic() < deadline:
-            act = fast_app_current(d).get("activity", "")
+            foreground = fast_app_current(d, allow_slow_fallback=not result_observation)
+            act = foreground.get("activity") or ""
             act_key = act.casefold()
+            if result_observation and not observed_navigation and act and not act_key.rsplit(".", 1)[-1].startswith("dmorder"):
+                r.log("s5: 点击提交后前台页面变化，订单待核实")
+                observed_navigation = True
             now = time.monotonic()
             # 只读观察：~0.5s 一次 dump 取全页文本，分类但不点击（上游 0.3s 粒度）
             merged = ""
             if now - last_dump >= 0.5:
                 last_dump = now
                 try:
-                    root5 = ET.fromstring(d.dump_hierarchy())
-                    merged = " ".join(
-                        (n.get("text") or "").strip()
-                        for n in root5.iter("node")
-                        if n.get("visible-to-user") != "false"
-                        and (n.get("text") or "").strip()
-                    )
+                    if result_observation:
+                        frame = r.read_transition_frame(deadline, active=False)
+                        root5 = frame[1] if frame is not None else None
+                        if root5 is not None:
+                            merged = " ".join(visible_order_labels(root5))
+                    else:
+                        root5 = ET.fromstring(d.dump_hierarchy())
+                        merged = " ".join(
+                            (n.get("text") or "").strip()
+                            for n in root5.iter("node")
+                            if n.get("visible-to-user") != "false"
+                            and (n.get("text") or "").strip()
+                        )
                 except Exception:
                     root5, merged = None, ""
-            if any(m in act_key for m in payment_activities):
+            if not result_observation and any(m in act_key for m in payment_activities):
                 if root5 is not None and any("滑块" in t or "安全验证" in t for t in merged.split()):
                     r.log("STOP: 收银台出现验证拦截——红线，交人工")
                     return 1
@@ -1902,7 +2109,10 @@ def _run(args, mode: str) -> int:
                     r.log("STOP: 检测到未支付订单但无法归属本次提交（上游 preexisting_order）"
                           "——停止自动操作，请人工核实订单列表")
                     return 1
-                if any(m in merged for m in payment_text_markers):
+                payment_text = any(m in merged for m in payment_text_markers)
+                if result_observation:
+                    payment_text = has_order_payment_signal(merged, act_key, payment_activities)
+                if payment_text:
                     records[-1]["status"] = "awaiting_user_payment"
                     gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
                     r.mark("cashier")
