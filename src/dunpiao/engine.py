@@ -473,10 +473,11 @@ class Runner:
         self.log(f"入口探测超时：{len(q_ms)} 次查询共 {sum(q_ms):.0f}ms")
         return None
 
-    def wait_rush_entry(self, timeout=3.0):
+    def wait_rush_entry(self, timeout=3.0, *, order_only=False, preselect=False):
         """用同一份窗口快照确认转页，并交给票档或订单步骤。"""
         start = time.monotonic()
         deadline = start + timeout
+        label = "订单入口" if order_only else "入口读页"
         active = True
         attempts = 0
         last_sku = None
@@ -485,7 +486,7 @@ class Runner:
             attempts += 1
             try:
                 options = {"root_in_active": True} if active else {}
-                xml = read_hierarchy(self.d, "s1_entry", self.log, **options)
+                xml = read_hierarchy(self.d, label, self.log, **options)
                 root = ET.fromstring(xml)
             except RemoteDisconnected:
                 raise
@@ -493,21 +494,30 @@ class Runner:
                 if not active:
                     raise
                 active = False
-                self.log(f"s1: 活动窗口读取失败（{type(exc).__name__}），回退完整读取")
+                self.log(f"{label}: 活动窗口读取失败（{type(exc).__name__}），回退完整读取")
                 continue
+            state = "unknown_or_other"
             if any(n.get("package") == "cn.damai" for n in root):
                 rep = probe.analyze(root, "cn.damai")
                 state = rep["state"]
+                if order_only and not active and state == "unknown_or_other":
+                    foreground = fast_app_current(self.d)
+                    if foreground.get("package") == "cn.damai":
+                        rep = probe.analyze(root, "cn.damai", foreground.get("activity"))
+                        state = rep["state"]
                 if state == "order_confirm_page":
                     (self.out / "s2_after.xml").write_text(xml, encoding="utf-8")
-                    self.log(f"入口读页：{attempts} 帧确认直达订单页（{(time.monotonic()-start)*1000:.0f}ms）")
+                    elapsed_ms = (time.monotonic() - start) * 1000
+                    self.log(f"{label}：{attempts} 帧读到订单页（{elapsed_ms:.0f}ms，复用首帧）")
                     return state, (root, rep)
                 if state == "login_blocked":
-                    self.log("STOP: 购票入口出现登录提示")
+                    self.log(f"STOP: {label}出现登录提示")
                     return None, None
-                session_items = reflow.session_item_bounds(root)
-                if state.startswith("sku") or session_items:
+                session_items = () if order_only else reflow.session_item_bounds(root)
+                if not order_only and (state.startswith("sku") or session_items):
                     last_sku = xml, root, rep
+                    if preselect and self.preselected_confirm_bounds(root, rep):
+                        break
                     price_xy, buy_xy = self.sku_coords(root, self.target_price)
                     if (price_xy and buy_xy) or reservation_panel(root) or (
                         session_items and not rep.get("sku", {}).get("tier_count")
@@ -517,11 +527,14 @@ class Runner:
                     last_sku = None
             else:
                 last_sku = None
+            if order_only and active and state == "unknown_or_other" and time.monotonic() - start >= 0.35:
+                active = False
             nap = min(deadline, started + POLL_FAST) - time.monotonic()
             if nap > 0:
                 time.sleep(nap)
         if last_sku is None:
-            self.log(f"入口读页超时：{attempts} 帧未读到票档或订单页")
+            expected_page = "订单页" if order_only else "票档或订单页"
+            self.log(f"{label}超时：{attempts} 帧未读到{expected_page}")
             return None, None
         xml, root, rep = last_sku
         (self.out / "s2_sku.xml").write_text(xml, encoding="utf-8")
@@ -612,7 +625,27 @@ class Runner:
                         price_xy = center(b)
         return price_xy, buy_xy
 
-    def confirm_rush_sku(self, root, rep, price_xy, *, preselect):
+    def sku_confirm_bounds(self, root, *, require_clickable=False):
+        for node in root.iter("node"):
+            if node.get("resource-id") != BTN_BUY or node.get("enabled") != "true":
+                continue
+            if require_clickable and node.get("clickable") != "true":
+                continue
+            bounds = parse_bounds(node.get("bounds"))
+            if bounds and len(bounds) == 4 and on_screen(bounds, self.w, self.h):
+                return bounds
+        return None
+
+    def preselected_confirm_bounds(self, root, rep):
+        if rep["state"] != "sku_page" or reservation_panel(root):
+            return None
+        if not any(n.get("resource-id") == S.QUANTITY_CONTAINER_ID and n.get("enabled") == "true"
+                   for n in root.iter("node")):
+            return None
+        return self.sku_confirm_bounds(root, require_clickable=True)
+
+    def tap_sku_confirm(self, root, rep, price_xy, *, preselect):
+        """核对票档并发送一次确认点击，由调用方观察转场。"""
         self.tier_unavailable = False   # 每轮重置（回流多轮共用 Runner）
         if not self.rush_sku_ready(root, rep):
             return False
@@ -642,14 +675,12 @@ class Runner:
             root, rep = self.snap("s2_after_select")
             if not self.rush_sku_ready(root, rep):
                 return False
-        buy = next((n for n in root.iter("node") if n.get("resource-id") == BTN_BUY
-                    and n.get("enabled") == "true"), None)
-        bounds = parse_bounds(buy.get("bounds")) if buy is not None else None
-        if not bounds or not on_screen(bounds, self.w, self.h):
+        bounds = self.sku_confirm_bounds(root)
+        if not bounds:
             self.log("STOP: 当前票档页没有可定位的确定按钮")
             return False
         self.tap(bounds, "当前面板确定")
-        return self.fast_poll(lambda: confirm_page_ready_u2(self.d), "s2_confirm", timeout=3.0)
+        return True
 
     def rush_sku_ready(self, root, rep):
         if reservation_panel(root):
@@ -1429,6 +1460,7 @@ def _run(args, mode: str) -> int:
         entered_order = False
         entry = None
         entry_snapshot = None
+        use_preselection = mode == "rush" and args.preselect and not args.capture_coords
         fresh_cta = None
         watched_panel = None
         if initial_reflow is not None:
@@ -1479,7 +1511,7 @@ def _run(args, mode: str) -> int:
             r.mark("cta_tap")
             fresh_cta = center(cta_b)
             if mode == "rush" and not args.capture_coords:
-                entry, entry_snapshot = r.wait_rush_entry()
+                entry, entry_snapshot = r.wait_rush_entry(preselect=use_preselection)
             else:
                 entry = r.wait_for_purchase_entry(3.0 if mode == "rush" else 0.45)
             if entry is None and mode != "rush":
@@ -1498,6 +1530,7 @@ def _run(args, mode: str) -> int:
             r.log("s1: 直达订单确认页（未展开 SKU）")
         else:
             r.log("s1: 进入 SKU 页")
+        order_snapshot = entry_snapshot if entered_order else None
         # ---- 回流监听：复用初始页，命中后复用最新票档快照 ----
         watched_tier = None
         if reflow_active:
@@ -1538,6 +1571,7 @@ def _run(args, mode: str) -> int:
             return 0
         if not entered_order:
             price_xy = buy_xy = None
+            preset_confirm = None
             if watched_tier is not None:
                 root = watched_panel
                 rep = probe.analyze(root, "cn.damai")
@@ -1560,13 +1594,21 @@ def _run(args, mode: str) -> int:
                 if mode == "rush" and reservation_panel(root) and not args.capture_coords:
                     r.log("STOP: 票档面板仍处于预约态")
                     return 1
-                price_xy, buy_xy = r.sku_coords(root, r.target_price)
-                if price_xy is None:
+                if use_preselection:
+                    preset_confirm = r.preselected_confirm_bounds(root, rep)
+                if preset_confirm is None:
+                    price_xy, buy_xy = r.sku_coords(root, r.target_price)
+                if preset_confirm is None and price_xy is None:
                     # 上游 price_selector：卡片可能未加载完，0.3s 后重 dump 一次
                     time.sleep(0.3)
                     root, rep = r.snap("s2_sku_retry")
-                    price_xy, buy_xy = r.sku_coords(root, r.target_price)
-                if price_xy is None and (args.session_index is not None or cfg.get("date")):
+                    if use_preselection:
+                        preset_confirm = r.preselected_confirm_bounds(root, rep)
+                    if preset_confirm is None:
+                        price_xy, buy_xy = r.sku_coords(root, r.target_price)
+                if preset_confirm is None and price_xy is None and (
+                    args.session_index is not None or cfg.get("date")
+                ):
                     # 两级面板（场次→票档）：预约预选未生效时面板先显示场次列表，
                     # 票档根本不在树里。按 --session-index / config.date 点选场次后重测。
                     r.log("s2: 未发现票档容器（疑似两级面板场次层），尝试选场次后重测")
@@ -1578,11 +1620,12 @@ def _run(args, mode: str) -> int:
                         price_xy, buy_xy = r.sku_coords(root, r.target_price)
                         rep = probe.analyze(root, "cn.damai")
                         cache_ok = False  # 面板已重选场次，旧缓存坐标不可信
-                if price_xy is None or buy_xy is None:
-                    r.log(f"STOP: SKU 坐标缺失（price_index={r.price_index}，"
-                          f"price={price_xy}, buy={buy_xy}）——票档序号可能超出实际票卡数")
-                    return 1
-                r.log(f"s2: 票价 {price_xy}，确定按钮 {buy_xy}（单 dump 双坐标）")
+                if preset_confirm is None:
+                    if price_xy is None or buy_xy is None:
+                        r.log(f"STOP: SKU 坐标缺失（price_index={r.price_index}，"
+                              f"price={price_xy}, buy={buy_xy}）——票档序号可能超出实际票卡数")
+                        return 1
+                    r.log(f"s2: 票价 {price_xy}，确定按钮 {buy_xy}（单 dump 双坐标）")
             if args.capture_coords:
                 coords_cache.save(ROOT, args.cache_key, {
                     "cta_xy": list(fresh_cta or cache["cta_xy"]),
@@ -1594,8 +1637,19 @@ def _run(args, mode: str) -> int:
                 return 0
             r.mark("coords_ready")
             if mode == "rush" or reflow_active:
-                path = "当前面板单击"
-                confirmed = r.confirm_rush_sku(root, rep, price_xy, preselect=mode == "rush" and args.preselect)
+                if preset_confirm is not None:
+                    path = "预选面板直点确定"
+                    r.tap(preset_confirm, "预选面板确定")
+                    confirm_sent = True
+                else:
+                    path = "当前面板单击"
+                    confirm_sent = r.tap_sku_confirm(root, rep, price_xy, preselect=use_preselection)
+                confirmed = False
+                if confirm_sent and mode == "rush":
+                    _, order_snapshot = r.wait_rush_entry(order_only=True)
+                    confirmed = order_snapshot is not None
+                elif confirm_sent:
+                    confirmed = r.fast_poll(lambda: confirm_page_ready_u2(d), "s2_confirm", timeout=3.0)
             else:
                 path = "shell批量连点"
                 confirmed = r.shell_price_and_buy_until_confirm(
@@ -1637,8 +1691,8 @@ def _run(args, mode: str) -> int:
                 return 1
             r.mark("order_confirm")
             r.log(f"s2: 到达订单确认页（{path}）")
-            # 到单成功 → 刷新缓存（本次实际生效的坐标）
-            if not reflow_active:
+            # 到单成功且已定位票档 → 刷新实际生效的坐标。
+            if not reflow_active and price_xy is not None:
                 coords_cache.save(ROOT, args.cache_key, {
                     "cta_xy": list(fresh_cta or cache["cta_xy"]),
                     "price_xy": list(price_xy), "buy_xy": list(buy_xy),
@@ -1647,7 +1701,7 @@ def _run(args, mode: str) -> int:
                 r.log("s2: 坐标缓存已刷新")
 
         # ---- Phase 5：观演人 checkbox 补选（上游 _finish_confirm）→ 全字段核对 ----
-        root, rep = (entry_snapshot if entered_order else None) or r.snap("s2_after")
+        root, rep = order_snapshot or r.snap("s2_after")
         r.mark("order_first_snapshot")
         users_cfg = [u.strip() for u in (cfg.get("users") or []) if isinstance(u, str) and u.strip()]
         if mode == "rush":
