@@ -222,7 +222,6 @@ def find_local_transient_retry_coords(
     瞬时标记可以在无法证明配对时仍把页面分类为错误；此时调用方拿到
     None，不得点击。
     """
-    parent_map = {child: parent for parent in root.iter() for child in parent}
     visible_nodes = [
         node
         for node in root.iter("node")
@@ -238,6 +237,8 @@ def find_local_transient_retry_coords(
     ]
     if not marker_nodes:
         return None
+    # 无瞬时标记时不建 parent map（热路径每帧调用，先便宜后贵）
+    parent_map = {child: parent for parent in root.iter() for child in parent}
     for action_node in visible_nodes:
         node_text = _node_visible_text(action_node)
         if not node_text:
@@ -298,29 +299,36 @@ def inspect_transient_failure(root, package: str, activity: str) -> dict:
     error_markers = tuple(
         sorted(m for m in TRANSIENT_ERROR_MARKERS if m in merged)
     )
-    structural_nodes = tuple(
-        (
-            node.get("resource-id") or "",
-            node.get("class") or "",
-            node.get("bounds") or "",
-            node.get("clickable") or "",
+    # 指纹与重试坐标只在确有瞬时标记时计算；干净帧直接返回，
+    # 避免每帧全树 repr + SHA-256（热路径单遍化）。
+    fingerprint = ""
+    retry_coords = None
+    if error_markers:
+        structural_nodes = tuple(
+            (
+                node.get("resource-id") or "",
+                node.get("class") or "",
+                node.get("bounds") or "",
+                node.get("clickable") or "",
+            )
+            for node in nodes
+            if node.get("visible-to-user") != "false"
         )
-        for node in nodes
-        if node.get("visible-to-user") != "false"
-    )
+        fingerprint = hashlib.sha256(
+            repr(structural_nodes).encode("utf-8")
+        ).hexdigest()[:20]
+        retry_coords = find_local_transient_retry_coords(root)
     return {
         "transient": bool(error_markers),
         "manual_verification": any(
             m in merged for m in MANUAL_VERIFICATION_MARKERS
         ),
         "pending_order": any(m in merged for m in PENDING_ORDER_MARKERS),
-        "retry_coords": find_local_transient_retry_coords(root),
+        "retry_coords": retry_coords,
         "blank": not meaningful_node,
         "package": package,
         "activity": activity,
-        "layout_fingerprint": hashlib.sha256(
-            repr(structural_nodes).encode("utf-8")
-        ).hexdigest()[:20],
+        "layout_fingerprint": fingerprint,
         "error_markers": error_markers,
     }
 

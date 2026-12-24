@@ -2,8 +2,10 @@
 """时钟信任评估与开售时刻 → 单调钟映射。
 
 移植自上游 HaTickets mobile/clock_sync.py（commit 76946bf 基线），保持 API 与
-阈值一致，仅做中文注释与包内路径适配：
-- 采样本地系统时间同步状态（macOS systemsetup / Linux timedatectl），不联网对时；
+阈值一致，本地扩展：
+- 先用多台 NTP 服务器实测 offset（中位数），失败才回退本地同步状态采样
+  （macOS systemsetup / Linux timedatectl）；系统显示「已同步」不等于
+  offset 为零，实测值直接修正开售 deadline；
 - 信任分级 trusted / warning / severe / unknown（阈值 0.150s / 1.000s）；
 - 把开售 wall-clock 时刻锚定到 time.monotonic()，避免 NTP 跳变破坏倒计时。
 
@@ -15,12 +17,24 @@ from __future__ import annotations
 import math
 import platform
 import re
+import socket
+import statistics
+import struct
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any, Callable, Mapping, Optional
+
+NTP_SERVERS = (
+    "ntp.aliyun.com",
+    "ntp.tencent.com",
+    "time.apple.com",
+    "cn.pool.ntp.org",
+)
+_NTP_EPOCH_DELTA = 2208988800  # 1900 -> 1970
 
 WARNING_OFFSET_SECONDS = 0.150
 SEVERE_OFFSET_SECONDS = 1.000
@@ -143,9 +157,86 @@ def _macos_sntp_observation() -> Optional[ClockObservation]:
         return None
 
 
+def _ntp_sample(server, timeout=1.2, sock_factory=socket.socket,
+                clock=time.time):
+    """单台 NTP 服务器采样，返回 (offset, rtt) 或 None。
+
+    offset = reference - local（正值本地偏慢），与本模块约定一致。
+    """
+    packet = bytearray(48)
+    packet[0] = 0x1B  # LI=0, VN=3, Mode=3 (client)
+    sock = sock_factory(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        sent = clock()
+        sock.sendto(bytes(packet), (server, 123))
+        data, _addr = sock.recvfrom(48)
+        received = clock()
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    if len(data) < 48:
+        return None
+    def _stamp(offset):
+        seconds, fraction = struct.unpack("!II", data[offset:offset + 8])
+        return seconds - _NTP_EPOCH_DELTA + fraction / 2**32
+    server_receive = _stamp(32)
+    server_transmit = _stamp(40)
+    if server_transmit <= 0:
+        return None
+    offset = ((server_receive - sent) + (server_transmit - received)) / 2
+    rtt = max(0.0, (received - sent) - (server_transmit - server_receive))
+    return offset, rtt
+
+
+def measure_ntp_offset(servers=NTP_SERVERS, timeout=1.2,
+                       sock_factory=socket.socket, clock=time.time):
+    """并行采样多台 NTP 服务器，取 offset 中位数。
+
+    任一服务器成功即返回观测；全部失败返回 None，调用方回退本地状态。
+    """
+    results = []
+
+    def worker(server):
+        sample = _ntp_sample(
+            server, timeout=timeout, sock_factory=sock_factory, clock=clock,
+        )
+        if sample is not None:
+            results.append((server, *sample))
+
+    threads = [
+        threading.Thread(target=worker, args=(server,), daemon=True)
+        for server in servers
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout + 0.5)
+    if not results:
+        return None
+    offsets = [offset for _server, offset, _rtt in results]
+    median = statistics.median(offsets)
+    spread = (max(offsets) - min(offsets)) / 2 if len(offsets) > 1 else 0.0
+    uncertainty = max(min(rtt for _s, _o, rtt in results) / 2, spread, 0.005)
+    return ClockObservation(
+        offset_seconds=median,
+        uncertainty_seconds=uncertainty,
+        synchronized=True,
+        source="ntp_measured",
+        detail="servers=%s" % ",".join(sorted(s for s, _o, _r in results)),
+    )
+
+
 @lru_cache(maxsize=1)
 def observe_local_clock() -> ClockObservation:
-    """检查本地系统时间同步状态（结果缓存）。"""
+    """实测 NTP offset 优先，失败回退本地同步状态（结果缓存）。"""
+    measured = measure_ntp_offset()
+    if measured is not None:
+        return measured
     system = platform.system()
     if system == "Darwin":
         output = _run_local_status_command(

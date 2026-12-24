@@ -251,7 +251,7 @@ def select_session(d, root, session_index: int, log=None, sleep=time.sleep, date
 
 def prepare_tiers(d, log, price_index: int, session_index: int | None = None,
                   sleep=time.sleep, wait: float = 2.5, poll: float = 0.25,
-                  date=None, city=None):
+                  date=None, city=None, read_root=None):
     """确保面板已显示票档（两级面板：场次→票档）。
 
     实测（2026-11-18）：①面板刚打开时无障碍树**既无票档也无场次项**（动画/渲染
@@ -259,11 +259,13 @@ def prepare_tiers(d, log, price_index: int, session_index: int | None = None,
     场次**，只显示场次列表——每次刷新后必须重选场次。
     返回 (root, tier_bounds)；tier_bounds 为 None 表示未能就绪。
     """
+    # read_root 由调用方注入直读帧实现，避开 dump_hierarchy 空帧重试等待
+    read = read_root or (lambda: ET.fromstring(d.dump_hierarchy()))
     deadline = time.monotonic() + wait
     root = None
     while True:
         try:
-            root = ET.fromstring(d.dump_hierarchy())
+            root = read()
         except Exception as e:
             log(f"reflow: dump 失败（{type(e).__name__}）")
             root = None
@@ -280,7 +282,7 @@ def prepare_tiers(d, log, price_index: int, session_index: int | None = None,
                                       date=date, city=city):
                     return root, None
                 try:
-                    root = ET.fromstring(d.dump_hierarchy())
+                    root = read()
                 except Exception:
                     return None, None
                 return root, sku_tier_bounds(root, price_index)
