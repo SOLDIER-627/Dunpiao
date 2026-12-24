@@ -65,7 +65,7 @@ TAP_RETRY_WINDOW = 1.0
 TAP_RETRY_MAX_FRAME_AGE = 0.25  # 补点依据的帧必须够新，防转场竞态
 # 提交前拥挤恢复：点「努力刷新」后至少隔这么久才接受下一帧拥挤判定，
 # 避免对同一帧反复点击；总次数有界，刷新后仍走全字段核对才提交。
-CONGESTION_REFRESH_INTERVAL = 0.35
+CONGESTION_REFRESH_INTERVAL = 0.15
 ORDER_PREVIEW_DEPTH = 16
 ORDER_PREVIEW_BUDGET = 0.35
 SALE_PREVIEW_DEPTH = 22
@@ -374,6 +374,29 @@ def preflight(d, r) -> None:
         pass
 
 
+SUBMIT_CONGESTION_MARKERS = ("继续尝试", "抢票人数太多", "人数过多")
+SUBMIT_SUCCESS_MARKERS = ("下单成功", "订单创建成功", "创建订单成功")
+
+
+def classify_submit_result(merged: str) -> str:
+    """提交后同页文本分类：congestion/success/sold_out/captcha/
+    pending/processing/unknown。只分类不点击，调用方决定停机方式。
+    """
+    if any(m in merged for m in SUBMIT_CONGESTION_MARKERS):
+        return "congestion"
+    if any(m in merged for m in SUBMIT_SUCCESS_MARKERS):
+        return "success"
+    if any(m in merged for m in ("已售罄", "库存不足", "暂时无票")):
+        return "sold_out"
+    if any(m in merged for m in ("滑块", "人机验证", "安全验证", "验证码")):
+        return "captcha"
+    if "未支付" in merged:
+        return "pending"
+    if any(m in merged for m in ("提交中", "处理中", "排队中", "正在提交")):
+        return "processing"
+    return "unknown"
+
+
 def confirm_page_ready_u2(d) -> bool:
     """上游 _confirm_page_ready：checkbox 或三个文本标记任一命中。"""
     if d(resourceId=CHECKBOX).exists:
@@ -387,7 +410,7 @@ def confirm_page_ready_u2(d) -> bool:
 class Runner:
     def __init__(self, d, out: Path, expected_total: str, target_price=None, *,
                  experiments=(), tap_retries=2, congestion_refresh_max=6,
-                 sale_prewarm=True, speculative_confirm_ms=0):
+                 sale_prewarm=True, speculative_confirm_ms=0, cta_lead_ms=0):
         self.d = d
         self.experiments = frozenset(experiments)
         self.out = out
@@ -401,6 +424,7 @@ class Runner:
         self.congestion_refresh_interval = CONGESTION_REFRESH_INTERVAL
         self.sale_prewarm = bool(sale_prewarm)
         self.speculative_confirm_ms = max(0, int(speculative_confirm_ms))
+        self.cta_lead_ms = max(0, int(cta_lead_ms))
         self.out.mkdir(parents=True, exist_ok=True)
         self.w, self.h = d.window_size()
         # 各阶段耗时打点：（阶段名，monotonic）；CTA 点击为基准零点
@@ -798,6 +822,9 @@ class Runner:
                     active=active, depth=ORDER_PREVIEW_DEPTH if preview else None,
                 )
                 read_ms = (time.monotonic() - started) * 1000
+                if preview and read_ms > 80:
+                    # 实战浅帧 85-344ms 不比活动帧快，放弃浅读切完整帧
+                    preview = False
                 window = "浅" if preview else "活动" if active else "完整"
                 readings.append(f"{window}{read_ms:.0f}{'空' if frame is None else ''}")
                 xml, root = frame if frame is not None else ("", ())
@@ -984,7 +1011,9 @@ class Runner:
             re.fullmatch(S.CTA_READY_PATTERN, item.removeprefix("safe_text:"))
             for item in note.split(",") if item.startswith("safe_text:")
         )
-        if not allowed or not positive:
+        if not allowed or not (positive or note == "no_text"):
+            # 自绘无文案按钮：倒计时节点消失本身就是翻转信号，
+            # 锚点坐标未变 + 标题核对通过即可点（王嘉尔实战无文案）
             return None
         return xml, root, rep
 
@@ -1018,7 +1047,18 @@ class Runner:
                         time.sleep(remaining)
                     continue
             if anchor is not None:
-                bounds, expires = anchor
+                bounds, expires, anchor_root, anchor_rep = anchor
+                if self.cta_lead_ms and started >= target_mono - self.cta_lead_ms / 1000:
+                    # 定时 CTA（opt-in）：不等翻转帧，校准时刻提前量到点就点
+                    # 已核对锚点；点早了落在倒计时按钮上无害，入口自愈兜底
+                    timed_rep = dict(anchor_rep)
+                    timed_rep["sale_time_text"] = ""
+                    timed_rep["timed_cta"] = True
+                    self.log(
+                        f"s1: 定时 CTA（提前 {self.cta_lead_ms}ms，"
+                        f"相对计划时刻 {(started - target_mono) * 1000:+.0f}ms）"
+                    )
+                    return anchor_root, timed_rep
                 if started < expires:
                     try:
                         polls += 1
@@ -1064,12 +1104,10 @@ class Runner:
                 return root, last
             if prewarm_enabled and countdown and not rush_detail_issues(last, cfg, require_title=True):
                 bounds = last["cta"]["container_bounds"]
-                _, note = cta_text_guard(root, bounds)
-                if note != "no_text" and on_screen(bounds, self.w, self.h):
-                    anchor = (bounds, min(deadline, done + 1.0))
+                if bounds and on_screen(bounds, self.w, self.h):
+                    anchor = (bounds, min(deadline, done + 1.0), root, last)
                 else:
                     prewarm_enabled = False
-                    self.log("s1: 当前购票区无文案，关闭预热锚点，使用完整核对")
             seen_in_window = seen_in_window or countdown
             wake = min(deadline, started + POLL_FAST) if countdown else min(deadline, target_mono)
             remaining = wake - time.monotonic()
@@ -1299,11 +1337,12 @@ class Runner:
             )
 
         congestion_frames = int(order_congestion(root))
+        congestion_needed = 2  # 首帧复核两帧防误判；刷新后一帧即可再点
 
         def ready_or_congested(rt, report):
             nonlocal congestion_frames
             congestion_frames = congestion_frames + 1 if order_congestion(rt) else 0
-            return ready(rt, report) or congestion_frames >= 2
+            return ready(rt, report) or congestion_frames >= congestion_needed
 
         if congestion_frames:
             self.log("s3: 订单页显示抢票人数过多，正在复核")
@@ -1341,6 +1380,7 @@ class Runner:
             if self.congestion_refresh_interval > 0:
                 time.sleep(self.congestion_refresh_interval)
             congestion_frames = 0
+            congestion_needed = 1
             root, rep = self.wait_until(
                 ready_or_congested, "s3_congestion", timeout=3.0,
                 poll_interval=POLL_FAST, order_transition=True,
@@ -1669,6 +1709,11 @@ def add_rush_args(ap) -> None:
         help="关闭开售预热锚点（默认开：浅读帧确认翻转后直接点 CTA）",
     )
     ap.add_argument(
+        "--cta-lead-ms", type=int, default=0,
+        help="定时 CTA：校准开售时刻提前 N 毫秒直点已核对锚点，不等翻转帧"
+             "（0 关闭，默认关；建议 30-80，演练验证后再开）",
+    )
+    ap.add_argument(
         "--speculative-confirm-ms", type=int, default=0,
         help="投机确定：预选模式下 CTA 后 N 毫秒直接点确定坐标，跳过面板"
              "检测帧（0 关闭，默认关；建议 300-400，演练验证后再开）",
@@ -1737,6 +1782,9 @@ def _run(args, mode: str) -> int:
         return 2
     if not 0 <= getattr(args, "tap_retries", 2) <= 5:
         print("STOP: --tap-retries 需要在 0 到 5 之间")
+        return 2
+    if not 0 <= getattr(args, "cta_lead_ms", 0) <= 500:
+        print("STOP: --cta-lead-ms 需要在 0 到 500 之间")
         return 2
     if not 0 <= getattr(args, "speculative_confirm_ms", 0) <= 2000:
         print("STOP: --speculative-confirm-ms 需要在 0 到 2000 之间")
@@ -1842,6 +1890,7 @@ def _run(args, mode: str) -> int:
         congestion_refresh_max=getattr(args, "congestion_refresh_max", 6),
         sale_prewarm=not getattr(args, "no_sale_prewarm", False),
         speculative_confirm_ms=getattr(args, "speculative_confirm_ms", 0),
+        cta_lead_ms=getattr(args, "cta_lead_ms", 0),
     )
     if r.experiments:
         r.log(f"性能实验：{', '.join(sorted(r.experiments))}")
@@ -2173,6 +2222,8 @@ def _run(args, mode: str) -> int:
                 r.log("STOP: 详情页未找到购票 CTA 容器")
                 return 1
             allow, note = cta_text_guard(root, cta_b)
+            if rep.get("timed_cta"):
+                allow, note = True, "timed_cta"
             if not allow:
                 r.log(f"STOP: CTA 文案护栏拦截（{note}）——疑似预约/预售态，不点击")
                 return 1
@@ -2556,6 +2607,7 @@ def _run(args, mode: str) -> int:
         result_observation = "result-observation" in r.experiments
         observed_navigation = False
         last_dump = 0.0
+        last_state_log = time.monotonic()
         root5 = None
         while time.monotonic() < deadline:
             foreground = fast_app_current(d, allow_slow_fallback=False)
@@ -2586,6 +2638,21 @@ def _run(args, mode: str) -> int:
                 r.log("RESULT: ✅ 提交成功到达收银台——待用户支付，流程终止")
                 return 0
             if merged:
+                submit_state = classify_submit_result(merged)
+                if submit_state == "congestion":
+                    # 提交后同页拥挤弹窗：不代点「继续尝试」，但立刻
+                    # 提示人工点击，不再静默等满 20s 验证窗口
+                    records[-1]["status"] = "result_unknown"
+                    gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
+                    r.log("STOP: 提交后出现拥挤弹窗（继续尝试）——脚本不代点，"
+                          "请立刻手动点「继续尝试」")
+                    return 1
+                if submit_state == "success":
+                    records[-1]["status"] = "awaiting_user_payment"
+                    gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
+                    r.mark("cashier")
+                    r.log("RESULT: ✅ 订单创建成功信号——待用户支付，流程终止")
+                    return 0
                 if any(m in merged for m in sold_out_markers):
                     if reflow_active:
                         records[-1]["status"] = "sold_out"
@@ -2611,6 +2678,10 @@ def _run(args, mode: str) -> int:
                     r.mark("cashier")
                     r.log("RESULT: ✅ 检测到支付页信号——待用户支付，流程终止")
                     return 0
+            if now - last_state_log >= 2.0:
+                last_state_log = now
+                r.log(f"s5: 提交后观察中 activity={act.split('.')[-1]} "
+                      f"state={classify_submit_result(merged) if merged else 'no_frame'}")
             time.sleep(POLL_PAGE)
         if sold_out_this_round:
             reflow_round += 1

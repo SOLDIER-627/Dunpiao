@@ -450,6 +450,20 @@ class IterationTest(P0TestCase):
         args = parser.parse_args([])
         self.assertFalse(args.no_sale_prewarm)
         self.assertEqual(args.speculative_confirm_ms, 0)
+        self.assertEqual(args.cta_lead_ms, 0)
+
+    def test_classify_submit_result(self):
+        self.assertEqual(
+            engine.classify_submit_result("抢票人数太多 请继续尝试"),
+            "congestion",
+        )
+        self.assertEqual(
+            engine.classify_submit_result("下单成功 待付款"), "success"
+        )
+        self.assertEqual(
+            engine.classify_submit_result("提交中 请稍候"), "processing"
+        )
+        self.assertEqual(engine.classify_submit_result("确认购买"), "unknown")
 
 
 if __name__ == "__main__":
