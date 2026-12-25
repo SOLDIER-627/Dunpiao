@@ -1017,6 +1017,17 @@ class Runner:
             return None
         return xml, root, rep
 
+    def _timed_cta_return(self, anchor, target_mono, started):
+        _bounds, _expires, anchor_root, anchor_rep = anchor
+        timed_rep = dict(anchor_rep)
+        timed_rep["sale_time_text"] = ""
+        timed_rep["timed_cta"] = True
+        self.log(
+            f"s1: 定时 CTA（提前 {self.cta_lead_ms}ms，"
+            f"相对计划时刻 {(started - target_mono) * 1000:+.0f}ms）"
+        )
+        return anchor_root, timed_rep
+
     def wait_sale_detail(self, target_mono, *, saw_countdown, cfg=None):
         """前段快查倒计时，最后一个短窗口用详情帧同时判定及核对。"""
         deadline = max(target_mono, time.monotonic()) + 3.0
@@ -1048,26 +1059,36 @@ class Runner:
                     continue
             if anchor is not None:
                 bounds, expires, anchor_root, anchor_rep = anchor
-                if self.cta_lead_ms and started >= target_mono - self.cta_lead_ms / 1000:
+                lead_at = target_mono - self.cta_lead_ms / 1000
+                if self.cta_lead_ms and started >= lead_at:
                     # 定时 CTA（opt-in）：不等翻转帧，校准时刻提前量到点就点
-                    # 已核对锚点；点早了落在倒计时按钮上无害，入口自愈兜底
-                    timed_rep = dict(anchor_rep)
-                    timed_rep["sale_time_text"] = ""
-                    timed_rep["timed_cta"] = True
-                    self.log(
-                        f"s1: 定时 CTA（提前 {self.cta_lead_ms}ms，"
-                        f"相对计划时刻 {(started - target_mono) * 1000:+.0f}ms）"
+                    return self._timed_cta_return(anchor, target_mono, started)
+                if self.cta_lead_ms and lead_at - started <= POLL_FAST + 0.01:
+                    # 临近 lead 时刻不再发可能阻塞的 exists 快查
+                    # （任贤齐场快查跨过 T-50ms 窗口导致定时未触发），
+                    # 直接睡到 lead 时刻触发
+                    time.sleep(max(0.0, lead_at - time.monotonic()))
+                    return self._timed_cta_return(
+                        anchor, target_mono, time.monotonic()
                     )
-                    return anchor_root, timed_rep
                 if started < expires:
                     try:
                         polls += 1
                         pending = bool(self.d(resourceId=S.SALE_TIME_ID).exists)
                         if pending:
-                            nap = min(deadline, expires, started + POLL_FAST) - time.monotonic()
+                            nap = min(
+                                deadline, expires, started + POLL_FAST,
+                                lead_at if self.cta_lead_ms else deadline,
+                            ) - time.monotonic()
                             if nap > 0:
                                 time.sleep(nap)
                             continue
+                        if self.cta_lead_ms and time.monotonic() >= lead_at:
+                            # 倒计时已消失且已过 lead 时刻：直接点锚点，
+                            # 不再花一帧确认（任贤齐场确认帧花了约 100ms）
+                            return self._timed_cta_return(
+                                anchor, target_mono, time.monotonic()
+                            )
                         preview = self.read_prewarmed_sale(expires, bounds, cfg)
                     except RemoteDisconnected:
                         raise
@@ -1106,6 +1127,10 @@ class Runner:
                 bounds = last["cta"]["container_bounds"]
                 if bounds and on_screen(bounds, self.w, self.h):
                     anchor = (bounds, min(deadline, done + 1.0), root, last)
+                    self.log(
+                        "s1: 预热锚点已建立"
+                        f"（相对计划时刻 {(done - target_mono) * 1000:+.0f}ms）"
+                    )
                 else:
                     prewarm_enabled = False
             seen_in_window = seen_in_window or countdown
@@ -2606,6 +2631,7 @@ def _run(args, mode: str) -> int:
         captcha_markers = ("滑块", "人机验证", "安全验证", "验证码")
         result_observation = "result-observation" in r.experiments
         observed_navigation = False
+        manual_continue_prompted = False
         last_dump = 0.0
         last_state_log = time.monotonic()
         root5 = None
@@ -2639,14 +2665,13 @@ def _run(args, mode: str) -> int:
                 return 0
             if merged:
                 submit_state = classify_submit_result(merged)
-                if submit_state == "congestion":
-                    # 提交后同页拥挤弹窗：不代点「继续尝试」，但立刻
-                    # 提示人工点击，不再静默等满 20s 验证窗口
-                    records[-1]["status"] = "result_unknown"
-                    gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
+                if submit_state == "congestion" and not manual_continue_prompted:
+                    # 提交后同页拥挤弹窗：不代点「继续尝试」，立刻提示
+                    # 人工点击，随后只读观察 15s 记录人工点击后的结果
+                    manual_continue_prompted = True
+                    deadline = max(deadline, time.monotonic() + 15.0)
                     r.log("STOP: 提交后出现拥挤弹窗（继续尝试）——脚本不代点，"
-                          "请立刻手动点「继续尝试」")
-                    return 1
+                          "请立刻手动点「继续尝试」；脚本只读观察 15s 记录结果")
                 if submit_state == "success":
                     records[-1]["status"] = "awaiting_user_payment"
                     gate.write_text(json.dumps(records, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -2665,7 +2690,9 @@ def _run(args, mode: str) -> int:
                 if any(m in merged for m in captcha_markers):
                     r.log("STOP: 提交后触发验证码/人机验证（上游 captcha）——红线，交人工")
                     return 1
-                if "未支付" in merged:
+                if "未支付" in merged and not any(
+                    m in merged for m in payment_text_markers
+                ):
                     r.log("STOP: 检测到未支付订单但无法归属本次提交（上游 preexisting_order）"
                           "——停止自动操作，请人工核实订单列表")
                     return 1
