@@ -1,0 +1,35 @@
+[10:58:27.553] === E2E 运行开始（submit=ON，expected_total=588.00，price_index=0，preselect=ON，上游 fast_pipeline 方法）===
+[10:58:27.557] preflight: uiautomator2 3.7.1
+[10:58:29.408] s0: 当前演出「北京·任贤齐2027齐迹北京演唱会 内地收官」，页面开售=12月25日 11:00开抢
+[10:58:30.627] clock: trust=warning(offset_exceeds_warning_threshold) source=ntp_measured/servers=ntp.aliyun.com,ntp.tencent.com offset=+171ms 开售=2026-12-25 11:00:00+0800
+[10:59:56.833] wait-open: 开始观察详情页（距离计划时刻 2995ms）
+[11:00:00.028] s1: 复用预热锚点，当前帧确认购票（相对计划时刻 +201ms）
+[11:00:00.030] 点击 详情页购票 CTA (742,2575)（相对校准时刻 +202ms）
+[11:00:00.131] 点击返回 详情页购票 CTA（+101ms）
+[11:00:00.655] 入口读页读帧（ms）：活动117 活动424 活动81
+[11:00:00.655] 入口读页：3 帧读到票档面板（624ms）
+[11:00:00.655] s1: 进入 SKU 页
+[11:00:00.656] 点击 预选面板确定 (931,2580)
+[11:00:00.762] 点击返回 预选面板确定（+107ms）
+[11:00:01.097] 订单入口读帧（ms）：活动324 活动26 完整43
+[11:00:01.097] 订单入口：3 帧读到订单页（441ms，复用首帧）
+[11:00:01.097] s2: 到达订单确认页（预选面板直点确定）
+[11:00:01.499] s3_load：2 次读取，0 个空帧，402ms
+[11:00:01.500] s3: 观演人 1/1 已勾选（页面快照）
+[11:00:01.504] s3: 订单核对 {"submit_button_visible": true, "quantity": "×1张", "amount": "588.00", "amount_match": true, "attendees_in_page": 1, "attendees_match": true, "attendees_checked": 1, "attendees_checked_match": true, "session_date": "2027-01-17", "session_date_match": true}
+[11:00:01.508] s4: 点击『立即提交』（提交前核对已全过）——此后不盲重试，到收银台即停
+[11:00:01.508] 点击 立即提交 (942,2581)
+[11:00:01.604] 点击返回 立即提交（+96ms）
+[11:00:02.498] STOP: 提交后出现拥挤弹窗（继续尝试）——脚本不代点，请立刻手动点「继续尝试」
+=== 耗时明细 ===
+  cta_tap                基准零点
+  entry_sku_page         t+ 0.625s  （步长  0.625s）
+  coords_ready           t+ 0.625s  （步长  0.001s）
+  batch1_done            t+ 1.067s  （步长  0.442s）
+  order_confirm          t+ 1.067s  （步长  0.000s）
+  order_first_snapshot   t+ 1.067s  （步长  0.000s）
+  order_snapshot_ready   t+ 1.469s  （步长  0.402s）
+  attendees_done         t+ 1.471s  （步长  0.002s）
+  verified               t+ 1.473s  （步长  0.002s）
+  submit_dispatch        t+ 1.478s  （步长  0.004s）
+  submit_tap             t+ 1.574s  （步长  0.096s）
