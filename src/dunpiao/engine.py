@@ -397,6 +397,40 @@ def classify_submit_result(merged: str) -> str:
     return "unknown"
 
 
+def continue_attempt_bounds(root):
+    """提交后拥挤弹窗「继续尝试」按钮 bounds：同帧须有拥挤文案。"""
+    if root is None:
+        return None
+    labels = visible_order_labels(root)
+    if not any("继续尝试" in t for t in labels):
+        return None
+    if not any(m in " ".join(labels) for m in SUBMIT_CONGESTION_MARKERS):
+        return None
+    for n in root.iter("node"):
+        text = (n.get("text") or "").strip()
+        desc = (n.get("content-desc") or "").strip()
+        if "继续尝试" not in (text, desc):
+            continue
+        if n.get("enabled") == "false" or n.get("visible-to-user") == "false":
+            continue
+        bounds = parse_bounds(n.get("bounds"))
+        if bounds and len(bounds) == 4:
+            return bounds
+    return None
+
+
+def submit_activity_state(activity: str) -> str:
+    """无帧时用前台 activity 兜底分类：payment/order/other/unknown。"""
+    key = (activity or "").casefold().rsplit(".", 1)[-1]
+    if not key:
+        return "unknown"
+    if any(m in key for m in ("payactivity", "cashier", "alipay", "payment")):
+        return "payment"
+    if key.startswith("dmorder"):
+        return "order"
+    return "other"
+
+
 def confirm_page_ready_u2(d) -> bool:
     """上游 _confirm_page_ready：checkbox 或三个文本标记任一命中。"""
     if d(resourceId=CHECKBOX).exists:
@@ -410,7 +444,8 @@ def confirm_page_ready_u2(d) -> bool:
 class Runner:
     def __init__(self, d, out: Path, expected_total: str, target_price=None, *,
                  experiments=(), tap_retries=2, congestion_refresh_max=6,
-                 sale_prewarm=True, speculative_confirm_ms=0, cta_lead_ms=0):
+                 sale_prewarm=True, speculative_confirm_ms=0, cta_lead_ms=0,
+                 auto_continue_max=0):
         self.d = d
         self.experiments = frozenset(experiments)
         self.out = out
@@ -425,6 +460,7 @@ class Runner:
         self.sale_prewarm = bool(sale_prewarm)
         self.speculative_confirm_ms = max(0, int(speculative_confirm_ms))
         self.cta_lead_ms = max(0, int(cta_lead_ms))
+        self.auto_continue_max = max(0, int(auto_continue_max))
         self.out.mkdir(parents=True, exist_ok=True)
         self.w, self.h = d.window_size()
         # 各阶段耗时打点：（阶段名，monotonic）；CTA 点击为基准零点
@@ -1739,6 +1775,11 @@ def add_rush_args(ap) -> None:
              "（0 关闭，默认关；建议 30-80，演练验证后再开）",
     )
     ap.add_argument(
+        "--auto-continue-max", type=int, default=0,
+        help="提交后拥挤弹窗自动点「继续尝试」上限（默认 0 人工点；"
+             "建议实战 3，每次点后只读观察，成功/售罄/验证即停）",
+    )
+    ap.add_argument(
         "--speculative-confirm-ms", type=int, default=0,
         help="投机确定：预选模式下 CTA 后 N 毫秒直接点确定坐标，跳过面板"
              "检测帧（0 关闭，默认关；建议 300-400，演练验证后再开）",
@@ -1807,6 +1848,9 @@ def _run(args, mode: str) -> int:
         return 2
     if not 0 <= getattr(args, "tap_retries", 2) <= 5:
         print("STOP: --tap-retries 需要在 0 到 5 之间")
+        return 2
+    if not 0 <= getattr(args, "auto_continue_max", 0) <= 5:
+        print("STOP: --auto-continue-max 需要在 0 到 5 之间")
         return 2
     if not 0 <= getattr(args, "cta_lead_ms", 0) <= 500:
         print("STOP: --cta-lead-ms 需要在 0 到 500 之间")
@@ -1916,6 +1960,7 @@ def _run(args, mode: str) -> int:
         sale_prewarm=not getattr(args, "no_sale_prewarm", False),
         speculative_confirm_ms=getattr(args, "speculative_confirm_ms", 0),
         cta_lead_ms=getattr(args, "cta_lead_ms", 0),
+        auto_continue_max=getattr(args, "auto_continue_max", 0),
     )
     if r.experiments:
         r.log(f"性能实验：{', '.join(sorted(r.experiments))}")
@@ -2632,6 +2677,9 @@ def _run(args, mode: str) -> int:
         result_observation = "result-observation" in r.experiments
         observed_navigation = False
         manual_continue_prompted = False
+        auto_continues = 0
+        manual_transition_seen = False
+        no_frame_streak = 0
         last_dump = 0.0
         last_state_log = time.monotonic()
         root5 = None
@@ -2648,13 +2696,15 @@ def _run(args, mode: str) -> int:
             if now - last_dump >= 0.5:
                 last_dump = now
                 try:
-                    frame = r.read_transition_frame(deadline, active=False)
+                    frame = r.read_transition_frame(
+                        min(deadline, time.monotonic() + 1.0), active=False
+                    )
                     root5 = frame[1] if frame is not None else None
                     if root5 is not None:
                         merged = " ".join(visible_order_labels(root5))
                 except Exception:
                     root5, merged = None, ""
-            if not result_observation and any(m in act_key for m in payment_activities):
+            if any(m in act_key for m in payment_activities):
                 if root5 is not None and any("滑块" in t or "安全验证" in t for t in merged.split()):
                     r.log("STOP: 收银台出现验证拦截——红线，交人工")
                     return 1
@@ -2665,6 +2715,21 @@ def _run(args, mode: str) -> int:
                 return 0
             if merged:
                 submit_state = classify_submit_result(merged)
+                if (
+                    submit_state == "congestion"
+                    and auto_continues < r.auto_continue_max
+                ):
+                    bounds = continue_attempt_bounds(root5)
+                    if bounds is not None and on_screen(bounds, r.w, r.h):
+                        auto_continues += 1
+                        deadline = max(deadline, time.monotonic() + 15.0)
+                        r.log(
+                            "s5: 提交后拥挤弹窗，自动点「继续尝试」"
+                            f"（第 {auto_continues}/{r.auto_continue_max} 次）"
+                        )
+                        r.tap(bounds, "继续尝试")
+                        last_dump = 0.0
+                        continue
                 if submit_state == "congestion" and not manual_continue_prompted:
                     # 提交后同页拥挤弹窗：不代点「继续尝试」，立刻提示
                     # 人工点击，随后只读观察 15s 记录人工点击后的结果
@@ -2705,10 +2770,30 @@ def _run(args, mode: str) -> int:
                     r.mark("cashier")
                     r.log("RESULT: ✅ 检测到支付页信号——待用户支付，流程终止")
                     return 0
+            if merged:
+                no_frame_streak = 0
+            else:
+                no_frame_streak += 1
+            if (
+                manual_continue_prompted and not manual_transition_seen
+                and no_frame_streak >= 2
+            ):
+                # 人工点「继续尝试」后连续无帧 = 转场/加载中（卓沅场
+                # no_frame×4），延长观察一次等结果落地，不当超时处理
+                manual_transition_seen = True
+                deadline = max(deadline, time.monotonic() + 10.0)
+                r.log("s5: 检测到人工点击后转场（连续无帧），"
+                      f"activity 兜底={submit_activity_state(act)}，"
+                      "观察窗口延长 10s")
             if now - last_state_log >= 2.0:
                 last_state_log = now
+                state = (
+                    classify_submit_result(merged) if merged
+                    else f"transition({submit_activity_state(act)})"
+                    if manual_transition_seen else "no_frame"
+                )
                 r.log(f"s5: 提交后观察中 activity={act.split('.')[-1]} "
-                      f"state={classify_submit_result(merged) if merged else 'no_frame'}")
+                      f"state={state}")
             time.sleep(POLL_PAGE)
         if sold_out_this_round:
             reflow_round += 1
