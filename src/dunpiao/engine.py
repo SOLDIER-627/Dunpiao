@@ -386,7 +386,7 @@ def classify_submit_result(merged: str) -> str:
         return "congestion"
     if any(m in merged for m in SUBMIT_SUCCESS_MARKERS):
         return "success"
-    if any(m in merged for m in ("已售罄", "库存不足", "暂时无票")):
+    if any(m in merged for m in ("已售罄", "库存不足", "暂时无票", "缺货登记")):
         return "sold_out"
     if any(m in merged for m in ("滑块", "人机验证", "安全验证", "验证码")):
         return "captcha"
@@ -1777,7 +1777,7 @@ def add_rush_args(ap) -> None:
     ap.add_argument(
         "--auto-continue-max", type=int, default=0,
         help="提交后拥挤弹窗自动点「继续尝试」上限（默认 0 人工点；"
-             "建议实战 3，每次点后只读观察，成功/售罄/验证即停）",
+             "建议实战 6（~1s 间隔覆盖瞬时拥堵窗口），成功/售罄/缺货登记/验证即停）",
     )
     ap.add_argument(
         "--speculative-confirm-ms", type=int, default=0,
@@ -1849,8 +1849,8 @@ def _run(args, mode: str) -> int:
     if not 0 <= getattr(args, "tap_retries", 2) <= 5:
         print("STOP: --tap-retries 需要在 0 到 5 之间")
         return 2
-    if not 0 <= getattr(args, "auto_continue_max", 0) <= 5:
-        print("STOP: --auto-continue-max 需要在 0 到 5 之间")
+    if not 0 <= getattr(args, "auto_continue_max", 0) <= 10:
+        print("STOP: --auto-continue-max 需要在 0 到 10 之间")
         return 2
     if not 0 <= getattr(args, "cta_lead_ms", 0) <= 500:
         print("STOP: --cta-lead-ms 需要在 0 到 500 之间")
@@ -2672,12 +2672,13 @@ def _run(args, mode: str) -> int:
         # 上游 verify_order_result 词表（逐字移植）
         payment_text_markers = ("立即支付", "去支付", "确认支付", "支付剩余时间", "收银台")
         payment_activities = ("payactivity", "cashier", "alipayclient", "paymentactivity")
-        sold_out_markers = ("已售罄", "库存不足", "暂时无票")
+        sold_out_markers = ("已售罄", "库存不足", "暂时无票", "缺货登记")
         captcha_markers = ("滑块", "人机验证", "安全验证", "验证码")
         result_observation = "result-observation" in r.experiments
         observed_navigation = False
         manual_continue_prompted = False
         auto_continues = 0
+        last_auto_continue_at = 0.0
         manual_transition_seen = False
         no_frame_streak = 0
         last_dump = 0.0
@@ -2721,6 +2722,11 @@ def _run(args, mode: str) -> int:
                 ):
                     bounds = continue_attempt_bounds(root5)
                     if bounds is not None and on_screen(bounds, r.w, r.h):
+                        # 实测 ~1s/次为服务端响应周期，间隔封底 0.8s
+                        wait = last_auto_continue_at + 0.8 - time.monotonic()
+                        if wait > 0:
+                            time.sleep(wait)
+                        last_auto_continue_at = time.monotonic()
                         auto_continues += 1
                         deadline = max(deadline, time.monotonic() + 15.0)
                         r.log(
