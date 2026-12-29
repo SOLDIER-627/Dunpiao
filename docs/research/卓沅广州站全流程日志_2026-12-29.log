@@ -1,0 +1,47 @@
+[11:14:37.088] === E2E 运行开始（submit=ON，expected_total=380.00，price_index=0，preselect=ON，上游 fast_pipeline 方法）===
+[11:14:37.093] preflight: uiautomator2 3.7.1
+[11:14:38.860] s0: 当前演出「广州·卓沅2026 K.E.Y巡回演唱会一广州站」，页面开售=12月29日 11:16开抢
+[11:14:39.030] clock: trust=warning(offset_exceeds_warning_threshold) source=ntp_measured/servers=cn.pool.ntp.org,ntp.aliyun.com,ntp.tencent.com,time.apple.com offset=+225ms 开售=2026-12-29 11:16:00+0800
+[11:15:56.775] wait-open: 开始观察详情页（距离计划时刻 2999ms）
+[11:15:59.250] s1: 预热锚点已建立（相对计划时刻 -524ms）
+[11:15:59.748] s1: 定时 CTA（提前 50ms，相对计划时刻 -27ms）
+[11:15:59.749] s1: CTA 文案护栏通过（timed_cta）
+[11:15:59.749] 点击 详情页购票 CTA (742,2575)（相对校准时刻 -25ms）
+[11:15:59.873] 点击返回 详情页购票 CTA（+124ms）
+[11:16:00.323] 入口读页读帧（ms）：活动154 活动364 活动52
+[11:16:00.324] 入口读页：3 帧读到票档面板（574ms）
+[11:16:00.324] s1: 进入 SKU 页
+[11:16:00.325] 点击 预选面板确定 (932,2580)
+[11:16:00.403] 点击返回 预选面板确定（+78ms）
+[11:16:00.779] 订单入口读帧（ms）：活动240 活动28 活动23 活动23 活动19 活动22 完整37
+[11:16:00.779] 订单入口：7 帧读到订单页（454ms，复用首帧）
+[11:16:00.779] s2: 到达订单确认页（预选面板直点确定）
+[11:16:01.128] s3_load：1 次读取，0 个空帧，349ms
+[11:16:01.130] s3: 观演人 1/1 已勾选（页面快照）
+[11:16:01.135] s3: 订单核对 {"submit_button_visible": true, "quantity": "×1张", "amount": "380.00", "amount_match": true, "attendees_in_page": 1, "attendees_match": true, "attendees_checked": 1, "attendees_checked_match": true, "session_date": "2027-01-30", "session_date_match": true}
+[11:16:01.138] s4: 点击『立即提交』（提交前核对已全过）——此后不盲重试，到收银台即停
+[11:16:01.138] 点击 立即提交 (942,2581)
+[11:16:01.240] 点击返回 立即提交（+102ms）
+[11:16:02.187] STOP: 提交后出现拥挤弹窗（继续尝试）——脚本不代点，请立刻手动点「继续尝试」；脚本只读观察 15s 记录结果
+[11:16:03.634] s5: 提交后观察中 activity=DmOrderActivity state=congestion
+[11:16:05.858] s5: 提交后观察中 activity=DmOrderActivity state=congestion
+[11:16:08.005] s5: 提交后观察中 activity=DmOrderActivity state=congestion
+[11:16:10.139] s5: 提交后观察中 activity=DmOrderActivity state=congestion
+[11:16:12.170] s5: 提交后观察中 activity=DmOrderActivity state=congestion
+[11:16:14.456] s5: 提交后观察中 activity=DmOrderActivity state=no_frame
+[11:16:16.788] s5: 提交后观察中 activity=DmOrderActivity state=no_frame
+[11:16:18.874] s5: 提交后观察中 activity=DmOrderActivity state=no_frame
+[11:16:21.030] s5: 提交后观察中 activity=DmOrderActivity state=no_frame
+[11:16:21.539] STOP: 订单验证超时（activity=DmOrderActivity，上游 timeout）——结果未知，不二次点击；请在大麦「我的→待付款/订单列表」人工核实
+=== 耗时明细 ===
+  cta_tap                基准零点
+  entry_sku_page         t+ 0.574s  （步长  0.574s）
+  coords_ready           t+ 0.575s  （步长  0.001s）
+  batch1_done            t+ 1.029s  （步长  0.455s）
+  order_confirm          t+ 1.029s  （步长  0.000s）
+  order_first_snapshot   t+ 1.030s  （步长  0.000s）
+  order_snapshot_ready   t+ 1.379s  （步长  0.349s）
+  attendees_done         t+ 1.381s  （步长  0.003s）
+  verified               t+ 1.385s  （步长  0.004s）
+  submit_dispatch        t+ 1.389s  （步长  0.003s）
+  submit_tap             t+ 1.490s  （步长  0.102s）
