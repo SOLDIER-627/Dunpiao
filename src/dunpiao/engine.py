@@ -397,6 +397,18 @@ def classify_submit_result(merged: str) -> str:
     return "unknown"
 
 
+def submit_activity_state(activity: str) -> str:
+    """无帧时用前台 activity 兜底分类：payment/order/other/unknown。"""
+    key = (activity or "").casefold().rsplit(".", 1)[-1]
+    if not key:
+        return "unknown"
+    if any(m in key for m in ("payactivity", "cashier", "alipay", "payment")):
+        return "payment"
+    if key.startswith("dmorder"):
+        return "order"
+    return "other"
+
+
 def confirm_page_ready_u2(d) -> bool:
     """上游 _confirm_page_ready：checkbox 或三个文本标记任一命中。"""
     if d(resourceId=CHECKBOX).exists:
@@ -2632,6 +2644,8 @@ def _run(args, mode: str) -> int:
         result_observation = "result-observation" in r.experiments
         observed_navigation = False
         manual_continue_prompted = False
+        manual_transition_seen = False
+        no_frame_streak = 0
         last_dump = 0.0
         last_state_log = time.monotonic()
         root5 = None
@@ -2648,13 +2662,15 @@ def _run(args, mode: str) -> int:
             if now - last_dump >= 0.5:
                 last_dump = now
                 try:
-                    frame = r.read_transition_frame(deadline, active=False)
+                    frame = r.read_transition_frame(
+                        min(deadline, time.monotonic() + 1.0), active=False
+                    )
                     root5 = frame[1] if frame is not None else None
                     if root5 is not None:
                         merged = " ".join(visible_order_labels(root5))
                 except Exception:
                     root5, merged = None, ""
-            if not result_observation and any(m in act_key for m in payment_activities):
+            if any(m in act_key for m in payment_activities):
                 if root5 is not None and any("滑块" in t or "安全验证" in t for t in merged.split()):
                     r.log("STOP: 收银台出现验证拦截——红线，交人工")
                     return 1
@@ -2705,10 +2721,30 @@ def _run(args, mode: str) -> int:
                     r.mark("cashier")
                     r.log("RESULT: ✅ 检测到支付页信号——待用户支付，流程终止")
                     return 0
+            if merged:
+                no_frame_streak = 0
+            else:
+                no_frame_streak += 1
+            if (
+                manual_continue_prompted and not manual_transition_seen
+                and no_frame_streak >= 2
+            ):
+                # 人工点「继续尝试」后连续无帧 = 转场/加载中（卓沅场
+                # no_frame×4），延长观察一次等结果落地，不当超时处理
+                manual_transition_seen = True
+                deadline = max(deadline, time.monotonic() + 10.0)
+                r.log("s5: 检测到人工点击后转场（连续无帧），"
+                      f"activity 兜底={submit_activity_state(act)}，"
+                      "观察窗口延长 10s")
             if now - last_state_log >= 2.0:
                 last_state_log = now
+                state = (
+                    classify_submit_result(merged) if merged
+                    else f"transition({submit_activity_state(act)})"
+                    if manual_transition_seen else "no_frame"
+                )
                 r.log(f"s5: 提交后观察中 activity={act.split('.')[-1]} "
-                      f"state={classify_submit_result(merged) if merged else 'no_frame'}")
+                      f"state={state}")
             time.sleep(POLL_PAGE)
         if sold_out_this_round:
             reflow_round += 1

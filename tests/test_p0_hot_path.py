@@ -464,6 +464,13 @@ class IterationTest(P0TestCase):
             engine.classify_submit_result("提交中 请稍候"), "processing"
         )
         self.assertEqual(engine.classify_submit_result("确认购买"), "unknown")
+        self.assertEqual(
+            engine.submit_activity_state("cn.damai.DmOrderActivity"), "order"
+        )
+        self.assertEqual(
+            engine.submit_activity_state("com.alipay.PayActivity"), "payment"
+        )
+        self.assertEqual(engine.submit_activity_state(""), "unknown")
 
 
 if __name__ == "__main__":
